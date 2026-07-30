@@ -70,6 +70,19 @@ class RegistryService:
         )
         return self.session.scalars(stmt).first()
 
+    def list_instances(self, states: Sequence[InstanceState]) -> list[Instance]:
+        """All instances currently in any of ``states`` (oldest first)."""
+        values = [s.value for s in states]
+        stmt = select(Instance).where(Instance.state.in_(values)).order_by(Instance.created_at)
+        return list(self.session.scalars(stmt).all())
+
+    def set_schema_version(self, instance_id: str, version: str) -> Instance:
+        """Record an instance's applied schema version (fleet migration tracking)."""
+        inst = self.get_instance(instance_id)
+        inst.schema_version = version
+        self.session.commit()
+        return inst
+
     def count_slots(self, states: Sequence[InstanceState]) -> int:
         """Count instances currently in any of ``states`` (for pool sizing)."""
         values = [s.value for s in states]
