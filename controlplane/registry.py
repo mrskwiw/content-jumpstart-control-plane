@@ -23,6 +23,7 @@ from controlplane.models import (
     InstanceState,
     Organization,
     OrgStatus,
+    Plan,
     ProvisioningEvent,
 )
 from provisioning.types import InstanceRecord
@@ -177,6 +178,52 @@ class RegistryService:
             stripe_subscription_id=stripe_subscription_id,
         )
         self.session.add(org)
+        self.session.commit()
+        return org
+
+    # ── billing lookups + mutations (BILLING-01) ──────────────────────────────
+    def get_organization_by_stripe_customer(self, customer_id: str) -> Organization | None:
+        """Resolve the org a Stripe webhook's ``customer`` id belongs to."""
+        return (
+            self.session.query(Organization)
+            .filter(Organization.stripe_customer_id == customer_id)
+            .one_or_none()
+        )
+
+    def get_plan_by_stripe_price(self, price_id: str) -> Plan | None:
+        """Resolve the plan a Stripe subscription's monthly/annual price id maps to."""
+        return (
+            self.session.query(Plan)
+            .filter(
+                (Plan.stripe_price_id_month == price_id) | (Plan.stripe_price_id_year == price_id)
+            )
+            .first()
+        )
+
+    def list_organization_instances(self, organization_id: str) -> list[Instance]:
+        """The instance(s) owned by an org (one, in the no-multitenancy model)."""
+        return (
+            self.session.query(Instance).filter(Instance.organization_id == organization_id).all()
+        )
+
+    def set_organization_billing(
+        self,
+        organization_id: str,
+        *,
+        plan_id: str | None = None,
+        stripe_subscription_id: str | None = None,
+        status: OrgStatus | None = None,
+    ) -> Organization:
+        """Update an org's plan / subscription / billing status (only given fields)."""
+        org = self.session.get(Organization, organization_id)
+        if org is None:
+            raise RegistryError(f"unknown organization: {organization_id}")
+        if plan_id is not None:
+            org.plan_id = plan_id
+        if stripe_subscription_id is not None:
+            org.stripe_subscription_id = stripe_subscription_id
+        if status is not None:
+            org.status = status.value
         self.session.commit()
         return org
 
