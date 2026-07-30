@@ -9,10 +9,11 @@ provisioned slot's cloud identifiers comes from a provisioning
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from controlplane.models import (
@@ -67,16 +68,30 @@ class RegistryService:
         )
         return self.session.scalars(stmt).first()
 
+    def count_slots(self, states: Sequence[InstanceState]) -> int:
+        """Count instances currently in any of ``states`` (for pool sizing)."""
+        values = [s.value for s in states]
+        stmt = select(func.count()).select_from(Instance).where(Instance.state.in_(values))
+        return int(self.session.scalar(stmt) or 0)
+
     # ── slot lifecycle ───────────────────────────────────────────────────────
     def create_pool_instance(
-        self, *, db_provider: str, db_org_shard: str | None, subdomain_fqdn: str
+        self,
+        *,
+        db_provider: str,
+        db_org_shard: str | None,
+        subdomain_fqdn: str,
+        slot_id: str | None = None,
     ) -> Instance:
+        # A caller-supplied slot_id lets cloud resource names match the registry
+        # row id (deterministic, so a retry can't duplicate — D-P-4).
         inst = Instance(
-            state=InstanceState.PROVISIONING.value,
             db_provider=db_provider,
             db_org_shard=db_org_shard,
             subdomain_fqdn=subdomain_fqdn,
         )
+        if slot_id is not None:
+            inst.id = slot_id
         self.session.add(inst)
         self.session.commit()
         return inst
