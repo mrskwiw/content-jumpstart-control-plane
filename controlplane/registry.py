@@ -107,6 +107,7 @@ class RegistryService:
         inst.db_org_shard = record.db_shard
         inst.render_service_id = record.render_service_id
         inst.render_service_url = record.render_service_url
+        inst.dns_record_id = record.dns_record_id
         inst.subdomain_fqdn = record.subdomain_fqdn
         inst.secret_ref = secret_ref  # DSN lives in the secrets manager, not here
         self._transition(inst, InstanceState.AVAILABLE)

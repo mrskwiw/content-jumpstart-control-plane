@@ -107,6 +107,7 @@ class Instance(Base):
     db_org_shard: Mapped[str | None] = mapped_column(String(128), default=None)
     render_service_id: Mapped[str | None] = mapped_column(String(128), default=None)
     render_service_url: Mapped[str | None] = mapped_column(String(255), default=None)
+    dns_record_id: Mapped[str | None] = mapped_column(String(128), default=None)
     secret_ref: Mapped[str | None] = mapped_column(String(255), default=None)
     subdomain_fqdn: Mapped[str | None] = mapped_column(String(255), default=None)
     schema_version: Mapped[str | None] = mapped_column(String(64), default=None)
