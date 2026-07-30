@@ -17,6 +17,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from controlplane.models import (
+    Domain,
     IdempotencyKey,
     Instance,
     InstanceState,
@@ -184,6 +185,35 @@ class RegistryService:
         self.session.add(event)
         self.session.commit()
         return event
+
+    # ── domains ───────────────────────────────────────────────────────────────
+    def create_domain(
+        self, instance_id: str, hostname: str, kind: str, cert_status: str = "pending"
+    ) -> Domain:
+        domain = Domain(
+            instance_id=instance_id, hostname=hostname, kind=kind, cert_status=cert_status
+        )
+        self.session.add(domain)
+        self.session.commit()
+        return domain
+
+    def mark_domain_canonical(self, domain_id: str) -> Domain:
+        """Flip a domain to canonical (cert issued), demoting any prior canonical."""
+        domain = self.session.get(Domain, domain_id)
+        if domain is None:
+            raise RegistryError(f"domain not found: {domain_id}")
+        prior = (
+            self.session.query(Domain)
+            .filter(Domain.instance_id == domain.instance_id, Domain.is_canonical.is_(True))
+            .all()
+        )
+        for other in prior:
+            other.is_canonical = False
+        domain.is_canonical = True
+        domain.cert_status = "issued"
+        domain.verified_at = datetime.now(UTC)
+        self.session.commit()
+        return domain
 
     # ── idempotency ───────────────────────────────────────────────────────────
     def get_idempotency(self, key: str) -> dict[str, Any] | None:
