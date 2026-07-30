@@ -1,0 +1,209 @@
+"""Provisioning orchestrators — compose the providers into full flows.
+
+``provision_blank_instance`` runs the warm-pool provision end to end (spec §6.1):
+database → host service → subdomain + cert → health-gate, building an
+:class:`InstanceRecord` step by step. On any failure it raises
+:class:`ProvisioningError` carrying the **partial** record so the caller can reap
+the resources already created. ``deprovision_instance`` is that reaper — used for
+cancel/lifecycle and for cleaning up failed slots — and is best-effort: it
+attempts every deletion even if one fails.
+
+The orchestrator is deliberately **provider-agnostic**: it depends only on the
+interfaces, so the Supabase→Neon swap (Q4) needs no change here.
+"""
+
+from __future__ import annotations
+
+import logging
+import secrets
+
+from provisioning.config import PlatformConfig, ServiceSpec, SlotSpec
+from provisioning.errors import ProvisioningError, ProvisioningStep
+from provisioning.interfaces import DatabaseProvider, DnsProvider, HostProvider
+from provisioning.types import CertStatus, InstanceRecord
+
+logger = logging.getLogger(__name__)
+
+_DB_READY_TIMEOUT = 300.0
+_CERT_TIMEOUT = 300.0
+_HEALTH_TIMEOUT = 600.0
+_SECRET_KEY_BYTES = 32
+_DB_PASSWORD_BYTES = 24
+
+
+def _provider_slug(db: DatabaseProvider) -> str:
+    return type(db).__name__.removesuffix("Provider").lower() or "unknown"
+
+
+def _hostname(url: str) -> str:
+    """Strip scheme/trailing slash from a service URL to get a CNAME target."""
+    return url.split("://", 1)[-1].strip("/")
+
+
+def _pool_env(cfg: PlatformConfig, slot: SlotSpec, database_url: str) -> dict[str, str]:
+    """Generic warm-pool env — NO customer identity (admin is seeded at claim).
+
+    ``PRIMARY_ADMIN_EMAIL`` / ``DEFAULT_USER_PASSWORD`` are intentionally absent:
+    a blank slot has no owner until the control plane seeds one at claim (S-01.4).
+    ``SECRET_KEY`` is generated here (per-slot, stable for its life) rather than
+    via a host-specific "generate" flag, keeping the host provider generic.
+    """
+    env: dict[str, str] = {
+        "DATABASE_URL": database_url,
+        "SECRET_KEY": secrets.token_urlsafe(_SECRET_KEY_BYTES),
+        "CORS_ORIGINS": f"https://{slot.subdomain_fqdn}",
+        "ANTHROPIC_API_KEY": cfg.anthropic_api_key,
+        "ANTHROPIC_MODEL": cfg.anthropic_model,
+        # NOTE: under B1 the instance stops handling Stripe (S-01.4/B-01.5); kept
+        # here until that retirement so a current-build instance boots cleanly.
+        "STRIPE_SECRET_KEY": cfg.stripe_secret_key,
+        "STRIPE_PUBLISHABLE_KEY": cfg.stripe_publishable_key,
+        "STRIPE_WEBHOOK_SECRET": cfg.stripe_webhook_secret,
+        "DEBUG_MODE": "false",
+        "PARALLEL_GENERATION": "true",
+        "MAX_CONCURRENT_API_CALLS": "5",
+        "ENFORCE_RESOURCE_OWNERSHIP": "false",
+    }
+    env.update(cfg.extra_env)
+    return env
+
+
+def _service_spec(cfg: PlatformConfig, slot: SlotSpec, database_url: str) -> ServiceSpec:
+    return ServiceSpec(
+        name=slot.slot_id,
+        repo=cfg.render_repo,
+        branch=cfg.render_branch,
+        plan=cfg.render_plan,
+        region=cfg.render_region,
+        dockerfile_path=cfg.render_dockerfile_path,
+        health_check_path=cfg.render_health_check_path,
+        env_vars=_pool_env(cfg, slot, database_url),
+    )
+
+
+def provision_blank_instance(
+    cfg: PlatformConfig,
+    slot: SlotSpec,
+    db: DatabaseProvider,
+    host: HostProvider,
+    dns: DnsProvider,
+) -> InstanceRecord:
+    """Provision one blank, claimable warm-pool slot (or raise with a partial)."""
+    rec = InstanceRecord(slot_id=slot.slot_id, db_provider=_provider_slug(db))
+    db_password = secrets.token_urlsafe(_DB_PASSWORD_BYTES)
+    step = ProvisioningStep.CREATE_DB
+    try:
+        # 1. Database
+        project = db.create_project(slot.slot_id, cfg.db_region, db_password, shard=slot.db_shard)
+        rec.db_ref = project.ref
+        rec.db_region = project.region
+        rec.db_shard = project.shard
+
+        step = ProvisioningStep.WAIT_DB
+        db.wait_ready(project.ref, _DB_READY_TIMEOUT)
+
+        step = ProvisioningStep.APPLY_SCHEMA
+        db.apply_schema(project.ref, cfg.schema_sql)
+
+        step = ProvisioningStep.CONNECTION_STRING
+        rec.db_connection_string = db.connection_string(project.ref, db_password)
+
+        # 2. Host service (generic pool env — no customer identity yet)
+        step = ProvisioningStep.CREATE_SERVICE
+        service = host.create_service(_service_spec(cfg, slot, rec.db_connection_string))
+        rec.render_service_id = service.service_id
+        rec.render_service_url = service.url
+
+        # 3. Subdomain + cert (done at warm-up so claim is instant, Q2)
+        step = ProvisioningStep.CREATE_DNS
+        dns_record = dns.create_cname(slot.subdomain_fqdn, _hostname(service.url))
+        rec.dns_record_id = dns_record.record_id
+        rec.subdomain_fqdn = slot.subdomain_fqdn
+
+        step = ProvisioningStep.ADD_DOMAIN
+        domain = host.add_custom_domain(service.service_id, slot.subdomain_fqdn)
+        rec.cert_status = domain.cert_status
+
+        step = ProvisioningStep.WAIT_CERT
+        host.wait_cert(service.service_id, slot.subdomain_fqdn, _CERT_TIMEOUT)
+        rec.cert_status = CertStatus.ISSUED
+
+        # 4. Health-gate
+        step = ProvisioningStep.WAIT_HEALTHY
+        host.wait_healthy(service.service_id, cfg.render_health_check_path, _HEALTH_TIMEOUT)
+    except ProvisioningError as exc:
+        exc.partial = rec
+        logger.warning("provision failed slot=%s step=%s", slot.slot_id, exc.step.value)
+        raise
+    except Exception as exc:  # noqa: BLE001 — wrap any unexpected error with partial state
+        raise ProvisioningError(
+            step, f"unexpected error: {type(exc).__name__}", cause=exc, partial=rec
+        ) from exc
+
+    logger.info("provisioned blank slot=%s", slot.slot_id)
+    return rec
+
+
+def provision_or_reap(
+    cfg: PlatformConfig,
+    slot: SlotSpec,
+    db: DatabaseProvider,
+    host: HostProvider,
+    dns: DnsProvider,
+) -> InstanceRecord:
+    """Provision a slot; on failure, reap the partial before re-raising (S-01.1f).
+
+    The convenience the refill worker (CP-c) uses so a failed provision never
+    strands half-created cloud resources (which would silently bleed cost).
+    Reaping is best-effort: if it too fails, that is logged but the original
+    provisioning error is what propagates (it is the actionable one).
+    """
+    try:
+        return provision_blank_instance(cfg, slot, db, host, dns)
+    except ProvisioningError as exc:
+        if exc.partial is not None:
+            try:
+                deprovision_instance(exc.partial, db, host, dns)
+                logger.info("reaped partial after failed provision slot=%s", slot.slot_id)
+            except ProvisioningError:
+                logger.error("reap after failed provision INCOMPLETE slot=%s", slot.slot_id)
+        raise
+
+
+def deprovision_instance(
+    rec: InstanceRecord,
+    db: DatabaseProvider,
+    host: HostProvider,
+    dns: DnsProvider,
+) -> None:
+    """Delete every resource in ``rec`` (best-effort; reverse of create order).
+
+    Used for cancellation/lifecycle and for reaping a failed provision's partial
+    record. Every deletion is attempted even if an earlier one fails, so as much
+    is reclaimed as possible; a summary error is raised if any failed.
+    """
+    errors: list[ProvisioningError] = []
+
+    if rec.dns_record_id:
+        try:
+            dns.delete_record(rec.dns_record_id)
+        except ProvisioningError as exc:
+            errors.append(exc)
+    if rec.render_service_id:
+        try:
+            host.delete_service(rec.render_service_id)
+        except ProvisioningError as exc:
+            errors.append(exc)
+    if rec.db_ref:
+        try:
+            db.delete_project(rec.db_ref)
+        except ProvisioningError as exc:
+            errors.append(exc)
+
+    if errors:
+        raise ProvisioningError(
+            ProvisioningStep.DELETE_SERVICE,
+            f"deprovision incomplete for slot={rec.slot_id}: "
+            f"{len(errors)} error(s): {[str(e) for e in errors]}",
+        )
+    logger.info("deprovisioned slot=%s", rec.slot_id)

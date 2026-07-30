@@ -14,6 +14,11 @@ from provisioning.errors import (
     ProvisioningTimeout,
 )
 from provisioning.interfaces import DatabaseProvider, DnsProvider, HostProvider
+from provisioning.orchestrator import (
+    deprovision_instance,
+    provision_blank_instance,
+    provision_or_reap,
+)
 from provisioning.render import RenderHostProvider
 from provisioning.supabase import SupabaseProvider
 from provisioning.types import (
@@ -49,4 +54,8 @@ __all__ = [
     "SupabaseProvider",
     "RenderHostProvider",
     "CloudflareDnsProvider",
+    # orchestrators
+    "provision_blank_instance",
+    "provision_or_reap",
+    "deprovision_instance",
 ]
