@@ -3,7 +3,9 @@ name = "content-jumpstart-control-plane"
 version = "0.1.0"
 description = "Fleet control plane: signup, billing, registry, warm-pool provisioning for Content Jumpstart tenant instances."
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "requests>=2.31",
+]
 
 [tool.black]
 line-length = 100
@@ -22,6 +24,10 @@ strict = true
 warn_unused_ignores = true
 disallow_untyped_defs = true
 mypy_path = "."
+
+[[tool.mypy.overrides]]
+module = ["requests", "requests.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

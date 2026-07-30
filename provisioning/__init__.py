@@ -13,6 +13,8 @@ from provisioning.errors import (
     ProvisioningTimeout,
 )
 from provisioning.interfaces import DatabaseProvider, DnsProvider, HostProvider
+from provisioning.render import RenderHostProvider
+from provisioning.supabase import SupabaseProvider
 from provisioning.types import (
     CertStatus,
     DbProject,
@@ -42,4 +44,7 @@ __all__ = [
     "DatabaseProvider",
     "DnsProvider",
     "HostProvider",
+    # provider implementations
+    "SupabaseProvider",
+    "RenderHostProvider",
 ]
