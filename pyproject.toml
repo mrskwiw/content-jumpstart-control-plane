@@ -5,6 +5,10 @@ description = "Fleet control plane: signup, billing, registry, warm-pool provisi
 requires-python = ">=3.11"
 dependencies = [
     "requests>=2.31",
+    "fastapi>=0.115",
+    "sqlalchemy>=2.0",
+    "alembic>=1.13",
+    "uvicorn[standard]>=0.30",
 ]
 
 [tool.black]

@@ -1,0 +1,178 @@
+"""Registry service — the control plane's source of truth over the slot lifecycle.
+
+Wraps a SQLAlchemy session with the create → available → claim → deprovision
+transitions (spec-control-plane.md §5), validating every state change so an
+invalid transition is a loud error, never silent corruption. Persistence of a
+provisioned slot's cloud identifiers comes from a provisioning
+:class:`~provisioning.types.InstanceRecord` (S-01.1).
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from controlplane.models import (
+    Instance,
+    InstanceState,
+    Organization,
+    OrgStatus,
+    ProvisioningEvent,
+)
+from provisioning.types import InstanceRecord
+
+# Allowed forward transitions. Anything not listed raises RegistryError.
+_VALID_TRANSITIONS: dict[InstanceState, frozenset[InstanceState]] = {
+    InstanceState.PROVISIONING: frozenset({InstanceState.AVAILABLE, InstanceState.FAILED}),
+    InstanceState.AVAILABLE: frozenset(
+        {InstanceState.CLAIMING, InstanceState.DEPROVISIONING, InstanceState.FAILED}
+    ),
+    InstanceState.CLAIMING: frozenset(
+        {InstanceState.ASSIGNED, InstanceState.AVAILABLE, InstanceState.FAILED}
+    ),
+    InstanceState.ASSIGNED: frozenset({InstanceState.DEPROVISIONING}),
+    InstanceState.DEPROVISIONING: frozenset({InstanceState.DEPROVISIONED, InstanceState.FAILED}),
+    InstanceState.FAILED: frozenset({InstanceState.DEPROVISIONING, InstanceState.DEPROVISIONED}),
+    InstanceState.DEPROVISIONED: frozenset(),
+}
+
+
+class RegistryError(Exception):
+    """Invalid registry operation (bad state transition, missing row)."""
+
+
+class RegistryService:
+    def __init__(self, session: Session) -> None:
+        self.session = session
+
+    # ── reads ────────────────────────────────────────────────────────────────
+    def get_instance(self, instance_id: str) -> Instance:
+        inst = self.session.get(Instance, instance_id)
+        if inst is None:
+            raise RegistryError(f"instance not found: {instance_id}")
+        return inst
+
+    def next_available(self) -> Instance | None:
+        # NOTE: prod claim will add row locking (FOR UPDATE SKIP LOCKED) so two
+        # concurrent claims can't grab the same slot; added with the claim path
+        # (CP-e). Registry stays SQLite-testable here.
+        stmt = (
+            select(Instance)
+            .where(Instance.state == InstanceState.AVAILABLE.value)
+            .order_by(Instance.created_at)
+            .limit(1)
+        )
+        return self.session.scalars(stmt).first()
+
+    # ── slot lifecycle ───────────────────────────────────────────────────────
+    def create_pool_instance(
+        self, *, db_provider: str, db_org_shard: str | None, subdomain_fqdn: str
+    ) -> Instance:
+        inst = Instance(
+            state=InstanceState.PROVISIONING.value,
+            db_provider=db_provider,
+            db_org_shard=db_org_shard,
+            subdomain_fqdn=subdomain_fqdn,
+        )
+        self.session.add(inst)
+        self.session.commit()
+        return inst
+
+    def record_provisioned(
+        self, instance_id: str, record: InstanceRecord, *, secret_ref: str
+    ) -> Instance:
+        """Persist a completed provision's cloud identifiers, then mark AVAILABLE."""
+        inst = self.get_instance(instance_id)
+        inst.db_project_ref = record.db_ref
+        inst.db_region = record.db_region
+        inst.db_org_shard = record.db_shard
+        inst.render_service_id = record.render_service_id
+        inst.render_service_url = record.render_service_url
+        inst.subdomain_fqdn = record.subdomain_fqdn
+        inst.secret_ref = secret_ref  # DSN lives in the secrets manager, not here
+        self._transition(inst, InstanceState.AVAILABLE)
+        self.session.commit()
+        return inst
+
+    def mark_failed(self, instance_id: str, reason: str) -> Instance:
+        inst = self.get_instance(instance_id)
+        inst.error_message = reason
+        self._transition(inst, InstanceState.FAILED)
+        self.session.commit()
+        return inst
+
+    def claim(self, instance_id: str, organization_id: str) -> Instance:
+        """Bind an AVAILABLE slot to an org: AVAILABLE → CLAIMING → ASSIGNED."""
+        inst = self.get_instance(instance_id)
+        self._transition(inst, InstanceState.CLAIMING)
+        inst.organization_id = organization_id
+        inst.claimed_at = datetime.now(UTC)
+        self._transition(inst, InstanceState.ASSIGNED)
+        self.session.commit()
+        return inst
+
+    def begin_deprovision(self, instance_id: str) -> Instance:
+        inst = self.get_instance(instance_id)
+        self._transition(inst, InstanceState.DEPROVISIONING)
+        self.session.commit()
+        return inst
+
+    def mark_deprovisioned(self, instance_id: str) -> Instance:
+        inst = self.get_instance(instance_id)
+        self._transition(inst, InstanceState.DEPROVISIONED)
+        inst.deprovisioned_at = datetime.now(UTC)
+        self.session.commit()
+        return inst
+
+    # ── organizations ────────────────────────────────────────────────────────
+    def create_organization(
+        self,
+        *,
+        name: str,
+        billing_email: str,
+        plan_id: str | None = None,
+        stripe_customer_id: str | None = None,
+        stripe_subscription_id: str | None = None,
+    ) -> Organization:
+        org = Organization(
+            name=name,
+            billing_email=billing_email,
+            status=OrgStatus.ACTIVE.value if plan_id else OrgStatus.PENDING.value,
+            plan_id=plan_id,
+            stripe_customer_id=stripe_customer_id,
+            stripe_subscription_id=stripe_subscription_id,
+        )
+        self.session.add(org)
+        self.session.commit()
+        return org
+
+    # ── audit ────────────────────────────────────────────────────────────────
+    def record_event(
+        self,
+        event_type: str,
+        *,
+        instance_id: str | None = None,
+        organization_id: str | None = None,
+        detail: dict[str, Any] | None = None,
+    ) -> ProvisioningEvent:
+        event = ProvisioningEvent(
+            event_type=event_type,
+            instance_id=instance_id,
+            organization_id=organization_id,
+            detail=detail,
+        )
+        self.session.add(event)
+        self.session.commit()
+        return event
+
+    # ── internals ─────────────────────────────────────────────────────────────
+    def _transition(self, inst: Instance, to_state: InstanceState) -> None:
+        current = InstanceState(inst.state)
+        if to_state not in _VALID_TRANSITIONS[current]:
+            raise RegistryError(
+                f"invalid transition {current.value} -> {to_state.value} " f"for instance {inst.id}"
+            )
+        inst.state = to_state.value
