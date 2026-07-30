@@ -24,6 +24,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
+from controlplane.instance_writer import InstanceWriter
 from controlplane.models import Instance, OrgStatus, Plan
 from controlplane.registry import RegistryService
 
@@ -32,6 +33,27 @@ _ALLOWANCE_ROLLOVER_DAYS = 30  # plan credits roll 30 days then expire (D-BILL-4
 # (instance, amount, expires_at) -> lot id. In production this composes the secret
 # store + InstanceWriter.grant_credits; tests inject a recording fake.
 GrantAllowance = Callable[[Instance, int, "datetime | None"], str]
+
+
+def grant_allowance_for(writer_for: Callable[[Instance], InstanceWriter]) -> GrantAllowance:
+    """Production :data:`GrantAllowance`: resolve the instance's writer and credit its
+    owner account with an ``allowance`` lot.
+
+    ``writer_for`` is the same injection the claim path uses — in prod, ``lambda inst:
+    instance_writer_for(store, inst)`` (composed from the secret store); tests pass a
+    fake. Keeps :class:`BillingService` unaware of the secret manager.
+    """
+
+    def _grant(instance: Instance, amount: int, expires_at: datetime | None) -> str:
+        writer = writer_for(instance)
+        return writer.grant_credits(
+            user_id=writer.owner_user_id(),
+            amount=amount,
+            source="allowance",
+            expires_at=expires_at,
+        )
+
+    return _grant
 
 
 class StripeSignatureError(Exception):

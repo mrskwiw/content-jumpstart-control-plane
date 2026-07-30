@@ -105,3 +105,31 @@ def test_grant_credits_creates_lot(engine, writer):
         )
     assert row["amount"] == 3000 and row["remaining"] == 3000
     assert row["source"] == "trial" and row["expires_at"] is None
+
+
+def test_owner_user_id_returns_the_superuser(engine, writer):
+    uid = writer.seed_admin(email="op@acme.com", password="a-fresh-value")
+    assert writer.owner_user_id() == uid
+
+
+def test_owner_user_id_ignores_non_superusers(engine, writer):
+    from datetime import UTC, datetime
+
+    # A non-superuser member exists alongside the admin; the owner is the superuser.
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO users (id, email, hashed_password, is_active, is_superuser, "
+                "created_at) VALUES ('member-1', 'member@acme.com', 'x', 1, 0, :now)"
+            ),
+            {"now": datetime.now(UTC)},
+        )
+    admin_uid = writer.seed_admin(email="op@acme.com", password="a-fresh-value")
+    assert writer.owner_user_id() == admin_uid
+
+
+def test_owner_user_id_raises_when_no_superuser(engine, writer):
+    from controlplane.instance_writer import InstanceWriteError
+
+    with pytest.raises(InstanceWriteError):
+        writer.owner_user_id()  # empty users table

@@ -17,6 +17,12 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 
+from controlplane.billing import (
+    BillingService,
+    GrantAllowance,
+    StripeGateway,
+    StripeSignatureError,
+)
 from controlplane.claim import NoAvailableSlotError
 from controlplane.claim_service import UnknownPlanError, run_claim
 from controlplane.instance_writer import InstanceWriter
@@ -31,10 +37,18 @@ def configure(
     *,
     session_factory: Callable[[], Any],
     writer_for: Callable[[Instance], InstanceWriter],
+    stripe_gateway: StripeGateway | None = None,
+    grant_allowance: GrantAllowance | None = None,
 ) -> None:
-    """Wire the registry session factory + instance-writer resolver into the app."""
+    """Wire the registry session factory + instance-writer resolver into the app.
+
+    ``stripe_gateway`` + ``grant_allowance`` enable the Stripe webhook endpoint; when
+    unset (e.g. no billing configured yet) the endpoint returns 503.
+    """
     application.state.session_factory = session_factory
     application.state.writer_for = writer_for
+    application.state.stripe_gateway = stripe_gateway
+    application.state.grant_allowance = grant_allowance
 
 
 @app.get("/health")
@@ -91,3 +105,29 @@ def claim_endpoint(body: ClaimRequest, request: Request) -> ClaimResponse:
         temp_password=result.temp_password,
         organization_id=result.claim.organization_id,
     )
+
+
+@app.post("/webhooks/stripe")
+async def stripe_webhook(request: Request) -> dict[str, Any]:
+    """Stripe subscription/invoice webhook — verify, then apply the event once.
+
+    The raw body + ``Stripe-Signature`` header are handed to the injected
+    :class:`BillingService`; a bad signature is a 400. Idempotency (by Stripe event
+    id) lives in the service, so Stripe's at-least-once delivery is safe.
+    """
+    gateway: StripeGateway | None = request.app.state.stripe_gateway
+    grant: GrantAllowance | None = request.app.state.grant_allowance
+    if gateway is None or grant is None:
+        raise HTTPException(status_code=503, detail="Billing is not configured")
+
+    payload = await request.body()
+    sig_header = request.headers.get("Stripe-Signature", "")
+    session_factory = request.app.state.session_factory
+
+    with session_factory() as session:
+        registry = RegistryService(session)
+        service = BillingService(registry=registry, stripe=gateway, grant_allowance=grant)
+        try:
+            return service.handle_webhook(payload, sig_header)
+        except StripeSignatureError as exc:
+            raise HTTPException(status_code=400, detail="Invalid Stripe signature") from exc

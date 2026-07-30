@@ -24,6 +24,10 @@ import bcrypt
 from sqlalchemy import Engine, create_engine, text
 
 
+class InstanceWriteError(Exception):
+    """A direct instance-database write could not complete (e.g. no owner account)."""
+
+
 def _bcrypt_hash(password: str) -> str:
     """Standard $2b$ bcrypt hash the instance's raw-bcrypt verify accepts (D-CP-4)."""
     return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
@@ -67,6 +71,22 @@ class InstanceWriter:
                 },
             )
         return uid
+
+    def owner_user_id(self) -> str:
+        """The instance's owner account (earliest superuser).
+
+        Single-tenant instance ⇒ one paying account, so the subscription allowance is
+        granted here. Raises if the instance has no superuser (should never happen
+        post-seed).
+        """
+        with self._engine.begin() as conn:
+            row = conn.execute(
+                text("SELECT id FROM users WHERE is_superuser = :t ORDER BY created_at LIMIT 1"),
+                {"t": True},
+            ).first()
+        if row is None:
+            raise InstanceWriteError("instance has no owner (superuser) account")
+        return str(row[0])
 
     def set_instance_config(self, key: str, value: str) -> None:
         """Upsert an instance-global config value (``ON CONFLICT`` — SQLite + PG)."""

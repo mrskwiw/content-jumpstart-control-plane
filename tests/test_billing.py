@@ -194,3 +194,39 @@ def test_unknown_event_type_is_ignored(registry):
     event = {"id": "evt_x", "type": "charge.refunded", "data": {"object": {}}}
     svc = _service(registry, event)
     assert svc.handle_webhook(b"{}", "sig") == {"status": "ignored", "type": "charge.refunded"}
+
+
+class _FakeOwnerWriter:
+    """A writer that knows its owner + records the grant (grant_allowance_for test)."""
+
+    def __init__(self) -> None:
+        self.granted: dict[str, Any] = {}
+
+    def owner_user_id(self) -> str:
+        return "owner-uid"
+
+    def grant_credits(self, *, user_id: str, amount: int, source: str, expires_at=None) -> str:  # type: ignore[no-untyped-def]
+        self.granted = {
+            "user_id": user_id,
+            "amount": amount,
+            "source": source,
+            "expires_at": expires_at,
+        }
+        return "lot-x"
+
+
+def test_grant_allowance_for_credits_the_owner_account():
+    from controlplane.billing import grant_allowance_for
+
+    writer = _FakeOwnerWriter()
+    grant = grant_allowance_for(lambda _inst: writer)  # type: ignore[arg-type,return-value]
+
+    lot = grant(object(), 1000, datetime(2026, 8, 29, tzinfo=UTC))  # type: ignore[arg-type]
+
+    assert lot == "lot-x"
+    assert writer.granted == {
+        "user_id": "owner-uid",
+        "amount": 1000,
+        "source": "allowance",
+        "expires_at": datetime(2026, 8, 29, tzinfo=UTC),
+    }
