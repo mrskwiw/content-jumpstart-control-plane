@@ -1,0 +1,128 @@
+"""BILLING-01 — CheckoutService composes Stripe Checkout params (outbound half).
+
+Fully dependency-injected: a fake CheckoutGateway records the params (no Stripe SDK /
+no network). Asserts price selection (monthly vs annual), top-up unit amount + quantity,
+and that the credits metadata matches what the webhook side reads back.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from controlplane.checkout import CheckoutError, CheckoutService
+from controlplane.db import create_all
+from controlplane.models import Plan
+from controlplane.plans import seed_plans
+from controlplane.registry import RegistryService
+
+
+@pytest.fixture
+def registry() -> Iterator[RegistryService]:
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+        future=True,
+    )
+    create_all(engine)
+    factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False, future=True)
+    with factory() as s:
+        reg = RegistryService(s)
+        seed_plans(s)
+        plan = s.get(Plan, "starter")
+        plan.stripe_price_id_month = "price_month"
+        plan.stripe_price_id_year = "price_year"
+        s.commit()
+        yield reg
+
+
+class FakeGateway:
+    def __init__(self) -> None:
+        self.subscription_calls: list[dict[str, Any]] = []
+        self.payment_calls: list[dict[str, Any]] = []
+
+    def subscription_session(self, **kw: Any) -> str:
+        self.subscription_calls.append(kw)
+        return "https://checkout.stripe/sub"
+
+    def payment_session(self, **kw: Any) -> str:
+        self.payment_calls.append(kw)
+        return "https://checkout.stripe/pay"
+
+
+def _org(reg: RegistryService, *, customer="cus_1") -> str:
+    org = reg.create_organization(
+        name="Acme", billing_email="a@acme.com", plan_id="starter", stripe_customer_id=customer
+    )
+    return org.id
+
+
+def _service(reg, gateway):
+    return CheckoutService(
+        registry=reg,
+        gateway=gateway,
+        success_url="https://app/ok",
+        cancel_url="https://app/cancel",
+    )
+
+
+def test_subscription_checkout_uses_monthly_price(registry):
+    org_id = _org(registry)
+    gw = FakeGateway()
+    url = _service(registry, gw).subscription_checkout(org_id, "starter")
+
+    assert url == "https://checkout.stripe/sub"
+    call = gw.subscription_calls[0]
+    assert call["price_id"] == "price_month"
+    assert call["customer_id"] == "cus_1"
+    assert call["metadata"] == {"org_id": org_id, "plan_id": "starter"}
+
+
+def test_subscription_checkout_annual_uses_year_price(registry):
+    org_id = _org(registry)
+    gw = FakeGateway()
+    _service(registry, gw).subscription_checkout(org_id, "starter", annual=True)
+    assert gw.subscription_calls[0]["price_id"] == "price_year"
+
+
+def test_subscription_checkout_missing_price_raises(registry):
+    # Freelancer has no stripe price id seeded.
+    org_id = _org(registry)
+    with pytest.raises(CheckoutError, match="no Stripe"):
+        _service(registry, FakeGateway()).subscription_checkout(org_id, "freelancer")
+
+
+def test_topup_checkout_sets_amount_quantity_and_credits_metadata(registry):
+    org_id = _org(registry)
+    gw = FakeGateway()
+    url = _service(registry, gw).topup_checkout(org_id, 500)
+
+    assert url == "https://checkout.stripe/pay"
+    call = gw.payment_calls[0]
+    assert call["unit_amount_cents"] == 100  # $1/credit
+    assert call["quantity"] == 500
+    # credits metadata is exactly what checkout.session.completed grants as a topup lot
+    assert call["metadata"] == {"org_id": org_id, "credits": "500"}
+
+
+def test_topup_checkout_rejects_non_positive(registry):
+    org_id = _org(registry)
+    with pytest.raises(CheckoutError):
+        _service(registry, FakeGateway()).topup_checkout(org_id, 0)
+
+
+def test_unknown_org_raises(registry):
+    with pytest.raises(CheckoutError, match="unknown organization"):
+        _service(registry, FakeGateway()).topup_checkout("nope", 100)
+
+
+def test_unknown_plan_raises(registry):
+    org_id = _org(registry)
+    with pytest.raises(CheckoutError, match="unknown plan"):
+        _service(registry, FakeGateway()).subscription_checkout(org_id, "nope")
