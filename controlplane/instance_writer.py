@@ -1,0 +1,112 @@
+"""Instance-write layer (CP-d): seed a claimed slot's database directly.
+
+At claim, the control plane connects to the slot's instance database (it holds
+the ``postgres``-role DSN) and directly (spec-control-plane.md §7):
+  1. **seeds the admin user** — a bcrypt hash the instance's ``verify_password``
+     accepts (the D-CP-4 contract, pinned by the instance-side test), with
+     ``must_change_password=True`` so the operator sets their own password on
+     first login (S-01.4f);
+  2. **writes instance-global config** (plan tier, account state, canonical
+     domain) into the ``instance_config`` singleton (S-01.4a);
+  3. **grants the trial credit lot** into ``credit_lots`` (S-01.4b).
+
+No instance API, no redeploy. Uses SQLAlchemy Core ``text()`` so the exact same
+statements run on the SQLite test DB and the Postgres instance DB. Bound params
+carry Python types (``bool``/``datetime``) so the dialect adapts them.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+
+import bcrypt
+from sqlalchemy import Engine, create_engine, text
+
+
+def _bcrypt_hash(password: str) -> str:
+    """Standard $2b$ bcrypt hash the instance's raw-bcrypt verify accepts (D-CP-4)."""
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+
+
+class InstanceWriter:
+    """Direct writer for a single claimed instance's database."""
+
+    def __init__(self, dsn: str, *, engine: Engine | None = None) -> None:
+        # `engine` is injectable for tests; prod passes a DSN.
+        self._engine = engine if engine is not None else create_engine(dsn, future=True)
+
+    def seed_admin(
+        self,
+        *,
+        email: str,
+        password: str,
+        user_id: str | None = None,
+        must_change_password: bool = True,
+    ) -> str:
+        """Insert the owner admin user; returns its id. credit_balance starts at 0
+        (the trial allowance is a separate lot, not free welcome credits)."""
+        uid = user_id or uuid.uuid4().hex
+        now = datetime.now(UTC)
+        with self._engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO users (id, email, hashed_password, is_active, is_superuser, "
+                    "must_change_password, credit_balance, total_credits_purchased, "
+                    "total_credits_used, created_at) "
+                    "VALUES (:id, :email, :pw, :active, :superuser, :mcp, 0, 0, 0, :now)"
+                ),
+                {
+                    "id": uid,
+                    "email": email,
+                    "pw": _bcrypt_hash(password),
+                    "active": True,
+                    "superuser": True,
+                    "mcp": must_change_password,
+                    "now": now,
+                },
+            )
+        return uid
+
+    def set_instance_config(self, key: str, value: str) -> None:
+        """Upsert an instance-global config value (``ON CONFLICT`` — SQLite + PG)."""
+        now = datetime.now(UTC)
+        with self._engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO instance_config "
+                    "(key, value, is_encrypted, created_at, updated_at) "
+                    "VALUES (:key, :value, :enc, :now, :now) "
+                    "ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = :now"
+                ),
+                {"key": key, "value": value, "enc": False, "now": now},
+            )
+
+    def grant_credits(
+        self,
+        *,
+        user_id: str,
+        amount: int,
+        source: str,
+        expires_at: datetime | None = None,
+    ) -> str:
+        """Insert a credit lot (e.g. the trial allowance); returns the lot id."""
+        lot_id = uuid.uuid4().hex
+        now = datetime.now(UTC)
+        with self._engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO credit_lots (id, user_id, source, amount, remaining, "
+                    "expires_at, created_at) "
+                    "VALUES (:id, :uid, :src, :amt, :amt, :exp, :now)"
+                ),
+                {
+                    "id": lot_id,
+                    "uid": user_id,
+                    "src": source,
+                    "amt": amount,
+                    "exp": expires_at,
+                    "now": now,
+                },
+            )
+        return lot_id
