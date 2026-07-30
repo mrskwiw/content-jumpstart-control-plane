@@ -17,6 +17,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from controlplane.models import (
+    IdempotencyKey,
     Instance,
     InstanceState,
     Organization,
@@ -182,6 +183,17 @@ class RegistryService:
         self.session.add(event)
         self.session.commit()
         return event
+
+    # ── idempotency ───────────────────────────────────────────────────────────
+    def get_idempotency(self, key: str) -> dict[str, Any] | None:
+        """Return the stored result for ``key``, or None if unseen."""
+        row = self.session.get(IdempotencyKey, key)
+        return row.result if row is not None else None
+
+    def record_idempotency(self, key: str, result: dict[str, Any]) -> None:
+        """Persist a completed operation's result under ``key`` (PK-unique)."""
+        self.session.add(IdempotencyKey(key=key, result=result))
+        self.session.commit()
 
     # ── internals ─────────────────────────────────────────────────────────────
     def _transition(self, inst: Instance, to_state: InstanceState) -> None:

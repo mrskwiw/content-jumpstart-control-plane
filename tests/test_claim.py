@@ -9,7 +9,12 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from controlplane.claim import ClaimResult, NoAvailableSlotError, claim_slot
+from controlplane.claim import (
+    ClaimResult,
+    NoAvailableSlotError,
+    claim_slot,
+    claim_slot_idempotent,
+)
 from controlplane.db import create_all
 from controlplane.models import Instance, InstanceState
 from controlplane.registry import RegistryService
@@ -143,3 +148,53 @@ def test_claim_records_event(registry):
     _claim(registry, FakeWriter())
     events = registry.session.query(ProvisioningEvent).all()
     assert any(e.event_type == "claim_complete" for e in events)
+
+
+def test_idempotent_claim_replay_returns_cached_without_second_slot(registry):
+    # two slots available; a replayed key must consume only ONE.
+    _provision_available_slot(registry, subdomain="slot-a.app.cj.com")
+    reg2 = registry.create_pool_instance(
+        db_provider="supabase",
+        db_org_shard="org1",
+        subdomain_fqdn="slot-b.app.cj.com",
+        slot_id="slot-b",
+    )
+    rec = InstanceRecord(
+        slot_id="slot-b",
+        db_provider="supabase",
+        db_ref="ref2",
+        db_region="us-west-1",
+        db_connection_string="postgresql://y",
+        render_service_id="srv2",
+        render_service_url="https://slot-b.onrender.com",
+        subdomain_fqdn="slot-b.app.cj.com",
+        cert_status=CertStatus.ISSUED,
+    )
+    registry.record_provisioned(reg2.id, rec, secret_ref="secret://slot-b")
+
+    first = claim_slot_idempotent(
+        registry,
+        idempotency_key="stripe_sess_1",
+        org_name="Acme",
+        billing_email="a@acme.com",
+        admin_email="op@acme.com",
+        admin_password="temp-value-1",
+        plan_id="starter",
+        monthly_allowance=1000,
+        writer_for=lambda _inst: FakeWriter(),
+    )
+    replay = claim_slot_idempotent(
+        registry,
+        idempotency_key="stripe_sess_1",  # same key
+        org_name="Acme",
+        billing_email="a@acme.com",
+        admin_email="op@acme.com",
+        admin_password="temp-value-1",
+        plan_id="starter",
+        monthly_allowance=1000,
+        writer_for=lambda _inst: FakeWriter(),
+    )
+    assert replay == first  # same result, no new claim
+    # exactly one slot consumed; the other is still available
+    remaining = registry.next_available()
+    assert remaining is not None

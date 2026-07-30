@@ -18,8 +18,9 @@ fake; prod resolves ``instance.secret_ref`` → DSN → ``InstanceWriter``.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from controlplane.instance_writer import InstanceWriter
 from controlplane.models import Instance
@@ -112,3 +113,22 @@ def claim_slot(
         admin_email=admin_email,
         workspace_url=workspace_url,
     )
+
+
+def claim_slot_idempotent(
+    registry: RegistryService, *, idempotency_key: str, **claim_kwargs: Any
+) -> ClaimResult:
+    """Idempotent :func:`claim_slot`, keyed on e.g. a Stripe checkout-session id.
+
+    A replayed webhook returns the FIRST claim's result and does NOT claim a
+    second slot. The ``idempotency_keys`` PK backstops concurrent double-record.
+    (Full concurrency-safe locking — insert the key before claiming — is part of
+    the CP-e webhook wrapper; Stripe's own retries are sequential, which this
+    handles.)
+    """
+    cached = registry.get_idempotency(idempotency_key)
+    if cached is not None:
+        return ClaimResult(**cached)
+    result = claim_slot(registry, **claim_kwargs)
+    registry.record_idempotency(idempotency_key, asdict(result))
+    return result
