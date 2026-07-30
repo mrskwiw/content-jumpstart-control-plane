@@ -36,7 +36,7 @@ class RecordingGrant:
     def __init__(self) -> None:
         self.calls: list[int] = []
 
-    def __call__(self, instance, amount, expires_at) -> str:  # type: ignore[no-untyped-def]
+    def __call__(self, instance, amount, source, expires_at) -> str:  # type: ignore[no-untyped-def]
         self.calls.append(amount)
         return "lot"
 
@@ -89,7 +89,7 @@ def _client(factory, gateway, grant):  # type: ignore[no-untyped-def]
         session_factory=factory,
         writer_for=lambda _inst: None,  # type: ignore[arg-type,return-value]
         stripe_gateway=gateway,
-        grant_allowance=grant,
+        grant_credits=grant,
     )
     return TestClient(app)
 

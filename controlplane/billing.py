@@ -30,26 +30,28 @@ from controlplane.registry import RegistryService
 
 _ALLOWANCE_ROLLOVER_DAYS = 30  # plan credits roll 30 days then expire (D-BILL-4)
 
-# (instance, amount, expires_at) -> lot id. In production this composes the secret
-# store + InstanceWriter.grant_credits; tests inject a recording fake.
-GrantAllowance = Callable[[Instance, int, "datetime | None"], str]
+# (instance, amount, source, expires_at) -> lot id. In production this composes the
+# secret store + InstanceWriter.grant_credits; tests inject a recording fake. ``source``
+# is "allowance" (30-day) for subscription grants or "topup" (never-expiring) for
+# one-time purchases (D-BILL-4).
+GrantCredits = Callable[[Instance, int, str, "datetime | None"], str]
 
 
-def grant_allowance_for(writer_for: Callable[[Instance], InstanceWriter]) -> GrantAllowance:
-    """Production :data:`GrantAllowance`: resolve the instance's writer and credit its
-    owner account with an ``allowance`` lot.
+def grant_credits_for(writer_for: Callable[[Instance], InstanceWriter]) -> GrantCredits:
+    """Production :data:`GrantCredits`: resolve the instance's writer and credit its
+    owner account with a lot of the given ``source``.
 
     ``writer_for`` is the same injection the claim path uses — in prod, ``lambda inst:
     instance_writer_for(store, inst)`` (composed from the secret store); tests pass a
     fake. Keeps :class:`BillingService` unaware of the secret manager.
     """
 
-    def _grant(instance: Instance, amount: int, expires_at: datetime | None) -> str:
+    def _grant(instance: Instance, amount: int, source: str, expires_at: datetime | None) -> str:
         writer = writer_for(instance)
         return writer.grant_credits(
             user_id=writer.owner_user_id(),
             amount=amount,
-            source="allowance",
+            source=source,
             expires_at=expires_at,
         )
 
@@ -87,12 +89,12 @@ class BillingService:
         *,
         registry: RegistryService,
         stripe: StripeGateway,
-        grant_allowance: GrantAllowance,
+        grant_credits: GrantCredits,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._registry = registry
         self._stripe = stripe
-        self._grant = grant_allowance
+        self._grant = grant_credits
         self._now = now
 
     def handle_webhook(self, payload: bytes, sig_header: str) -> dict[str, Any]:
@@ -118,6 +120,8 @@ class BillingService:
             return self._on_subscription_upsert(obj)
         if etype == "customer.subscription.deleted":
             return self._on_subscription_deleted(obj)
+        if etype == "checkout.session.completed":
+            return self._on_checkout_completed(obj)
         return {"status": "ignored", "type": etype}
 
     def _on_invoice_paid(self, invoice: dict[str, Any]) -> dict[str, Any]:
@@ -139,7 +143,7 @@ class BillingService:
         granted = [
             {
                 "instance": inst.id,
-                "lot": self._grant(inst, plan.monthly_credit_allowance, expires_at),
+                "lot": self._grant(inst, plan.monthly_credit_allowance, "allowance", expires_at),
             }
             for inst in instances
         ]
@@ -189,3 +193,44 @@ class BillingService:
         # Past-due (not immediately suspended) — a grace window before access is cut.
         self._registry.set_organization_billing(org.id, status=OrgStatus.PAST_DUE)
         return {"status": "subscription_canceled", "org": org.id}
+
+    def _on_checkout_completed(self, session: dict[str, Any]) -> dict[str, Any]:
+        """One-time credit top-up purchase → grant a NEVER-expiring ``topup`` lot.
+
+        Only ``mode="payment"`` (one-time) sessions are top-ups; subscription-mode
+        checkouts are handled by the subscription/invoice events, so they are ignored
+        here. The purchased credit count is carried in ``metadata.credits`` (set when
+        the Checkout session is created — top-ups are $1/credit, D-BILL pricing).
+        """
+        if session.get("mode") != "payment":
+            return {"status": "ignored_mode", "mode": session.get("mode")}
+
+        customer_id = session.get("customer")
+        org = (
+            self._registry.get_organization_by_stripe_customer(customer_id) if customer_id else None
+        )
+        if org is None:
+            return {"status": "no_org", "customer": customer_id}
+
+        raw = (session.get("metadata") or {}).get("credits")
+        if raw is None:
+            return {"status": "no_credits", "org": org.id}
+        try:
+            credits = int(raw)
+        except (TypeError, ValueError):
+            return {"status": "no_credits", "org": org.id}
+        if credits <= 0:
+            return {"status": "no_credits", "org": org.id}
+
+        instances = self._registry.list_organization_instances(org.id)
+        # source="topup", expires_at=None → never expires (D-BILL-4).
+        granted = [
+            {"instance": inst.id, "lot": self._grant(inst, credits, "topup", None)}
+            for inst in instances
+        ]
+        self._registry.record_event(
+            "billing.topup_granted",
+            organization_id=org.id,
+            detail={"amount": credits, "instances": len(granted)},
+        )
+        return {"status": "topup_granted", "org": org.id, "amount": credits, "grants": granted}

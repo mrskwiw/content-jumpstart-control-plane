@@ -59,8 +59,12 @@ class RecordingGrant:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
 
-    def __call__(self, instance: Instance, amount: int, expires_at: datetime | None) -> str:
-        self.calls.append({"instance": instance.id, "amount": amount, "expires_at": expires_at})
+    def __call__(
+        self, instance: Instance, amount: int, source: str, expires_at: datetime | None
+    ) -> str:
+        self.calls.append(
+            {"instance": instance.id, "amount": amount, "source": source, "expires_at": expires_at}
+        )
         return f"lot-{len(self.calls)}"
 
 
@@ -94,7 +98,7 @@ def _service(reg, event=None, grant=None, *, raise_sig=False, now=None):
     return BillingService(
         registry=reg,
         stripe=FakeStripe(event, raise_sig=raise_sig),
-        grant_allowance=grant or RecordingGrant(),
+        grant_credits=grant or RecordingGrant(),
         now=now or (lambda: datetime(2026, 7, 30, tzinfo=UTC)),
     )
 
@@ -113,6 +117,7 @@ def test_invoice_paid_grants_monthly_allowance(registry):
     assert result["amount"] == 1000  # Starter allowance
     assert len(grant.calls) == 1
     assert grant.calls[0]["amount"] == 1000
+    assert grant.calls[0]["source"] == "allowance"
     # 30-day expiry from the injected now (2026-07-30 -> 2026-08-29).
     assert grant.calls[0]["expires_at"] == datetime(2026, 8, 29, tzinfo=UTC)
 
@@ -215,18 +220,76 @@ class _FakeOwnerWriter:
         return "lot-x"
 
 
-def test_grant_allowance_for_credits_the_owner_account():
-    from controlplane.billing import grant_allowance_for
+def test_grant_credits_for_credits_the_owner_account():
+    from controlplane.billing import grant_credits_for
 
     writer = _FakeOwnerWriter()
-    grant = grant_allowance_for(lambda _inst: writer)  # type: ignore[arg-type,return-value]
+    grant = grant_credits_for(lambda _inst: writer)  # type: ignore[arg-type,return-value]
 
-    lot = grant(object(), 1000, datetime(2026, 8, 29, tzinfo=UTC))  # type: ignore[arg-type]
+    lot = grant(object(), 500, "topup", None)  # type: ignore[arg-type]
 
     assert lot == "lot-x"
     assert writer.granted == {
         "user_id": "owner-uid",
-        "amount": 1000,
-        "source": "allowance",
-        "expires_at": datetime(2026, 8, 29, tzinfo=UTC),
+        "amount": 500,
+        "source": "topup",  # source passes through
+        "expires_at": None,
     }
+
+
+# ── top-up Checkout (checkout.session.completed) ────────────────────────────────
+
+
+def _checkout(credits, *, mode="payment", customer="cus_123", event_id="evt_co"):
+    return {
+        "id": event_id,
+        "type": "checkout.session.completed",
+        "data": {"object": {"mode": mode, "customer": customer, "metadata": {"credits": credits}}},
+    }
+
+
+def test_checkout_completed_grants_never_expiring_topup(registry):
+    _org_with_instance(registry)
+    grant = RecordingGrant()
+    svc = _service(registry, _checkout("500"), grant)
+
+    result = svc.handle_webhook(b"{}", "sig")
+
+    assert result["status"] == "topup_granted"
+    assert result["amount"] == 500
+    assert len(grant.calls) == 1
+    assert grant.calls[0]["amount"] == 500
+    assert grant.calls[0]["source"] == "topup"
+    assert grant.calls[0]["expires_at"] is None  # top-ups never expire
+
+
+def test_checkout_subscription_mode_is_ignored(registry):
+    _org_with_instance(registry)
+    grant = RecordingGrant()
+    svc = _service(registry, _checkout("500", mode="subscription"), grant)
+
+    result = svc.handle_webhook(b"{}", "sig")
+
+    assert result["status"] == "ignored_mode"
+    assert grant.calls == []  # subscription checkouts handled by sub/invoice events
+
+
+def test_checkout_missing_credits_no_grant(registry):
+    _org_with_instance(registry)
+    grant = RecordingGrant()
+    svc = _service(registry, _checkout(None), grant)
+
+    result = svc.handle_webhook(b"{}", "sig")
+
+    assert result["status"] == "no_credits"
+    assert grant.calls == []
+
+
+def test_checkout_is_idempotent(registry):
+    _org_with_instance(registry)
+    grant = RecordingGrant()
+    svc = _service(registry, _checkout("500"), grant)
+
+    svc.handle_webhook(b"{}", "sig")
+    svc.handle_webhook(b"{}", "sig")  # replay
+    assert len(grant.calls) == 1  # granted once

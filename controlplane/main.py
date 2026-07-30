@@ -19,7 +19,7 @@ from pydantic import BaseModel
 
 from controlplane.billing import (
     BillingService,
-    GrantAllowance,
+    GrantCredits,
     StripeGateway,
     StripeSignatureError,
 )
@@ -38,17 +38,17 @@ def configure(
     session_factory: Callable[[], Any],
     writer_for: Callable[[Instance], InstanceWriter],
     stripe_gateway: StripeGateway | None = None,
-    grant_allowance: GrantAllowance | None = None,
+    grant_credits: GrantCredits | None = None,
 ) -> None:
     """Wire the registry session factory + instance-writer resolver into the app.
 
-    ``stripe_gateway`` + ``grant_allowance`` enable the Stripe webhook endpoint; when
+    ``stripe_gateway`` + ``grant_credits`` enable the Stripe webhook endpoint; when
     unset (e.g. no billing configured yet) the endpoint returns 503.
     """
     application.state.session_factory = session_factory
     application.state.writer_for = writer_for
     application.state.stripe_gateway = stripe_gateway
-    application.state.grant_allowance = grant_allowance
+    application.state.grant_credits = grant_credits
 
 
 @app.get("/health")
@@ -116,7 +116,7 @@ async def stripe_webhook(request: Request) -> dict[str, Any]:
     id) lives in the service, so Stripe's at-least-once delivery is safe.
     """
     gateway: StripeGateway | None = request.app.state.stripe_gateway
-    grant: GrantAllowance | None = request.app.state.grant_allowance
+    grant: GrantCredits | None = request.app.state.grant_credits
     if gateway is None or grant is None:
         raise HTTPException(status_code=503, detail="Billing is not configured")
 
@@ -126,7 +126,7 @@ async def stripe_webhook(request: Request) -> dict[str, Any]:
 
     with session_factory() as session:
         registry = RegistryService(session)
-        service = BillingService(registry=registry, stripe=gateway, grant_allowance=grant)
+        service = BillingService(registry=registry, stripe=gateway, grant_credits=grant)
         try:
             return service.handle_webhook(payload, sig_header)
         except StripeSignatureError as exc:
