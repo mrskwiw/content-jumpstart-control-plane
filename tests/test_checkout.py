@@ -46,6 +46,7 @@ class FakeGateway:
     def __init__(self) -> None:
         self.subscription_calls: list[dict[str, Any]] = []
         self.payment_calls: list[dict[str, Any]] = []
+        self.update_calls: list[dict[str, Any]] = []
 
     def subscription_session(self, **kw: Any) -> str:
         self.subscription_calls.append(kw)
@@ -54,6 +55,9 @@ class FakeGateway:
     def payment_session(self, **kw: Any) -> str:
         self.payment_calls.append(kw)
         return "https://checkout.stripe/pay"
+
+    def update_subscription(self, **kw: Any) -> None:
+        self.update_calls.append(kw)
 
 
 def _org(reg: RegistryService, *, customer="cus_1") -> str:
@@ -126,3 +130,42 @@ def test_unknown_plan_raises(registry):
     org_id = _org(registry)
     with pytest.raises(CheckoutError, match="unknown plan"):
         _service(registry, FakeGateway()).subscription_checkout(org_id, "nope")
+
+
+def _org_with_sub(reg, *, sub="sub_1"):
+    org = reg.create_organization(
+        name="Acme",
+        billing_email="a@acme.com",
+        plan_id="starter",
+        stripe_customer_id="cus_1",
+        stripe_subscription_id=sub,
+    )
+    return org.id
+
+
+def test_change_plan_switches_subscription_price(registry):
+    org_id = _org_with_sub(registry)
+    gw = FakeGateway()
+    _service(registry, gw).change_plan(org_id, "starter", annual=True)
+
+    assert len(gw.update_calls) == 1
+    assert gw.update_calls[0] == {"subscription_id": "sub_1", "price_id": "price_year"}
+
+
+def test_change_plan_monthly_price(registry):
+    org_id = _org_with_sub(registry)
+    gw = FakeGateway()
+    _service(registry, gw).change_plan(org_id, "starter")
+    assert gw.update_calls[0]["price_id"] == "price_month"
+
+
+def test_change_plan_without_subscription_raises(registry):
+    org_id = _org(registry)  # no stripe_subscription_id
+    with pytest.raises(CheckoutError, match="no active subscription"):
+        _service(registry, FakeGateway()).change_plan(org_id, "starter")
+
+
+def test_change_plan_missing_price_raises(registry):
+    org_id = _org_with_sub(registry)
+    with pytest.raises(CheckoutError, match="no Stripe"):
+        _service(registry, FakeGateway()).change_plan(org_id, "freelancer")

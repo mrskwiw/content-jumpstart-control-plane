@@ -52,6 +52,10 @@ class CheckoutGateway(Protocol):
         metadata: dict[str, str],
     ) -> str: ...
 
+    def update_subscription(self, *, subscription_id: str, price_id: str) -> None:
+        """Switch an existing subscription to ``price_id`` (Stripe prorates the $)."""
+        ...
+
 
 class CheckoutService:
     """Composes Checkout parameters from the registry, delegates creation to the gateway."""
@@ -94,6 +98,29 @@ class CheckoutService:
             success_url=self._success_url,
             cancel_url=self._cancel_url,
             metadata={"org_id": org.id, "plan_id": plan.id},
+        )
+
+    def change_plan(self, organization_id: str, new_plan_id: str, *, annual: bool = False) -> None:
+        """Upgrade/downgrade an org's live subscription to another plan.
+
+        Switches the Stripe subscription's price (Stripe prorates the charge); the
+        resulting ``customer.subscription.updated`` webhook syncs the new tier into the
+        registry. Requires an existing subscription — a first-time subscribe goes
+        through :meth:`subscription_checkout` instead.
+        """
+        org = self._org(organization_id)
+        if not org.stripe_subscription_id:
+            raise CheckoutError(f"org {organization_id} has no active subscription to change")
+        plan = self._registry.session.get(Plan, new_plan_id)
+        if plan is None:
+            raise CheckoutError(f"unknown plan: {new_plan_id}")
+        price_id = plan.stripe_price_id_year if annual else plan.stripe_price_id_month
+        if not price_id:
+            raise CheckoutError(
+                f"plan {new_plan_id} has no Stripe {'annual' if annual else 'monthly'} price id"
+            )
+        self._gateway.update_subscription(
+            subscription_id=org.stripe_subscription_id, price_id=price_id
         )
 
     def topup_checkout(self, organization_id: str, credits: int) -> str:
