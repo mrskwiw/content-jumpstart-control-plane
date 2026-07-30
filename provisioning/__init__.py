@@ -6,6 +6,7 @@ S-01.1b–f). See ``docs/spec-s01-1-provisioning-lib.md``.
 
 from __future__ import annotations
 
+from provisioning.cloudflare import CloudflareDnsProvider
 from provisioning.config import PlatformConfig, ServiceSpec, SlotSpec
 from provisioning.errors import (
     ProvisioningError,
@@ -47,4 +48,5 @@ __all__ = [
     # provider implementations
     "SupabaseProvider",
     "RenderHostProvider",
+    "CloudflareDnsProvider",
 ]

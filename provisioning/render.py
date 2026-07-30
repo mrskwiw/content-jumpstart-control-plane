@@ -1,15 +1,10 @@
 """Render implementation of :class:`~provisioning.interfaces.HostProvider`.
 
 Lifts the create-service / set-env / deploy / delete logic from
-``provision_customer.py`` and adds a deploy-status **health-gate**. Render
-specifics (the API host, the ``{"service": …}`` response envelope, deploy
-statuses) are contained here.
-
-Scope note: ``add_custom_domain`` and ``wait_cert`` are implemented in **S-01.1c**
-alongside the Cloudflare DNS provider (they are one unit of work: create the
-subdomain record, attach the domain, wait for the cert). They raise
-``NotImplementedError`` here so the class still satisfies the ``HostProvider``
-Protocol.
+``provision_customer.py``, adds a deploy-status **health-gate**, and (S-01.1c)
+attaches a custom domain + waits for its TLS cert. Render specifics (the API
+host, the ``{"service": …}`` / ``{"customDomain": …}`` response envelopes,
+deploy + verification statuses) are contained here.
 """
 
 from __future__ import annotations
@@ -17,13 +12,14 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
+from typing import Any
 
 import requests
 
 from provisioning._http import request_or_raise
 from provisioning.config import ServiceSpec
 from provisioning.errors import ProvisioningError, ProvisioningStep, ProvisioningTimeout
-from provisioning.types import DomainStatus, HostService
+from provisioning.types import CertStatus, DomainStatus, HostService
 
 _API = "https://api.render.com/v1"
 _LIVE = "live"
@@ -33,6 +29,18 @@ _TERMINAL_FAILURES = frozenset(
 _POLL_INTERVAL = 10.0
 
 logger = logging.getLogger(__name__)
+
+
+def _cert_status(domain: dict[str, Any]) -> CertStatus:
+    """Map a Render custom-domain object to a :class:`CertStatus`.
+
+    Render verifies DNS then auto-issues the cert, so ``verificationStatus ==
+    "verified"`` means the cert is issued and served.
+    """
+    verification = str(domain.get("verificationStatus", "")).lower()
+    if verification == "verified":
+        return CertStatus.ISSUED
+    return CertStatus.VERIFYING if verification else CertStatus.PENDING
 
 
 class RenderHostProvider:
@@ -160,10 +168,50 @@ class RenderHostProvider:
             self._sleep(_POLL_INTERVAL)
 
     def add_custom_domain(self, service_id: str, fqdn: str) -> DomainStatus:
-        raise NotImplementedError("add_custom_domain lands in S-01.1c (with CloudflareDnsProvider)")
+        resp = request_or_raise(
+            self._session,
+            "POST",
+            f"{_API}/services/{service_id}/custom-domains",
+            ProvisioningStep.ADD_DOMAIN,
+            f"add domain {fqdn}",
+            timeout=self._http_timeout,
+            json={"name": fqdn},
+        )
+        data = resp.json()
+        domain = data.get("customDomain", data)  # Render may wrap the object
+        logger.info("render custom domain added service=%s fqdn=%s", service_id, fqdn)
+        return DomainStatus(fqdn=fqdn, cert_status=_cert_status(domain))
+
+    def _domain_cert_status(self, service_id: str, fqdn: str) -> CertStatus:
+        resp = request_or_raise(
+            self._session,
+            "GET",
+            f"{_API}/services/{service_id}/custom-domains",
+            ProvisioningStep.WAIT_CERT,
+            f"poll domain {fqdn}",
+            timeout=self._http_timeout,
+        )
+        for item in resp.json():
+            domain = item.get("customDomain", item)
+            if domain.get("name") == fqdn:
+                return _cert_status(domain)
+        return CertStatus.PENDING  # not listed yet
 
     def wait_cert(self, service_id: str, fqdn: str, timeout: float) -> None:
-        raise NotImplementedError("wait_cert lands in S-01.1c")
+        # Render issues/serves the TLS cert once it verifies the custom domain's
+        # DNS points to the service (spec §6.1). "verified" ⇒ cert issued.
+        deadline = self._clock() + timeout
+        while True:
+            status = self._domain_cert_status(service_id, fqdn)
+            if status is CertStatus.ISSUED:
+                logger.info("render cert issued service=%s fqdn=%s", service_id, fqdn)
+                return
+            if self._clock() >= deadline:
+                raise ProvisioningTimeout(
+                    ProvisioningStep.WAIT_CERT,
+                    f"cert for {fqdn} not issued after {timeout:.0f}s (status {status.value})",
+                )
+            self._sleep(_POLL_INTERVAL)
 
     def delete_service(self, service_id: str) -> None:
         request_or_raise(

@@ -6,6 +6,7 @@ import pytest
 from conftest import FakeResponse, FakeSession
 
 from provisioning import (
+    CertStatus,
     HostProvider,
     HostService,
     ProvisioningError,
@@ -132,9 +133,84 @@ def test_delete_service() -> None:
     assert session.calls[0][0] == "DELETE"
 
 
-def test_domain_methods_deferred_to_s011c() -> None:
-    prov = _provider(FakeSession([FakeResponse()]))
-    with pytest.raises(NotImplementedError):
-        prov.add_custom_domain("srv_1", "slot-a.app.content-jumpstart.com")
-    with pytest.raises(NotImplementedError):
-        prov.wait_cert("srv_1", "slot-a.app.content-jumpstart.com", timeout=1)
+def test_add_custom_domain_returns_status() -> None:
+    session = FakeSession(
+        [
+            FakeResponse(
+                201, {"id": "cd_1", "name": "slot-a.app.x.com", "verificationStatus": "unverified"}
+            )
+        ]
+    )
+    status = _provider(session).add_custom_domain("srv_1", "slot-a.app.x.com")
+    assert status.fqdn == "slot-a.app.x.com"
+    assert status.cert_status is CertStatus.VERIFYING
+    assert session.calls[0][2]["json"] == {"name": "slot-a.app.x.com"}
+
+
+def test_add_custom_domain_wrapped_envelope() -> None:
+    session = FakeSession(
+        [FakeResponse(201, {"customDomain": {"id": "cd_1", "name": "slot-a.app.x.com"}})]
+    )
+    status = _provider(session).add_custom_domain("srv_1", "slot-a.app.x.com")
+    assert status.cert_status is CertStatus.PENDING  # no verificationStatus yet
+
+
+def test_wait_cert_returns_when_verified() -> None:
+    session = FakeSession(
+        [
+            FakeResponse(
+                200,
+                [{"customDomain": {"name": "slot-a.app.x.com", "verificationStatus": "verified"}}],
+            )
+        ]
+    )
+    _provider(session).wait_cert("srv_1", "slot-a.app.x.com", timeout=100)
+
+
+def test_wait_cert_polls_then_verified() -> None:
+    session = FakeSession(
+        [
+            FakeResponse(
+                200,
+                [
+                    {
+                        "customDomain": {
+                            "name": "slot-a.app.x.com",
+                            "verificationStatus": "unverified",
+                        }
+                    }
+                ],
+            ),
+            FakeResponse(
+                200,
+                [{"customDomain": {"name": "slot-a.app.x.com", "verificationStatus": "verified"}}],
+            ),
+        ]
+    )
+    _provider(session).wait_cert("srv_1", "slot-a.app.x.com", timeout=100)
+    assert len(session.calls) == 2
+
+
+def test_wait_cert_times_out() -> None:
+    ticks = iter([0.0, 0.0, 999.0])
+    session = FakeSession(
+        [
+            FakeResponse(
+                200,
+                [
+                    {
+                        "customDomain": {
+                            "name": "slot-a.app.x.com",
+                            "verificationStatus": "unverified",
+                        }
+                    }
+                ],
+            )
+        ]
+    )
+    prov = RenderHostProvider(
+        "key", "ws_1", session=session, sleep=lambda _s: None, clock=lambda: next(ticks)  # type: ignore[arg-type]
+    )
+    with pytest.raises(ProvisioningTimeout) as ei:
+        prov.wait_cert("srv_1", "slot-a.app.x.com", timeout=1)
+    assert ei.value.step is ProvisioningStep.WAIT_CERT
