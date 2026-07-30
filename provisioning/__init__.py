@@ -1,0 +1,45 @@
+"""Provisioning library — non-interactive creation/teardown of siloed tenant instances.
+
+Public API (S-01.1a — types, config, errors, interfaces; behavior lands in
+S-01.1b–f). See ``docs/spec-s01-1-provisioning-lib.md``.
+"""
+
+from __future__ import annotations
+
+from provisioning.config import PlatformConfig, ServiceSpec, SlotSpec
+from provisioning.errors import (
+    ProvisioningError,
+    ProvisioningStep,
+    ProvisioningTimeout,
+)
+from provisioning.interfaces import DatabaseProvider, DnsProvider, HostProvider
+from provisioning.types import (
+    CertStatus,
+    DbProject,
+    DnsRecord,
+    DomainStatus,
+    HostService,
+    InstanceRecord,
+)
+
+__all__ = [
+    # config
+    "PlatformConfig",
+    "SlotSpec",
+    "ServiceSpec",
+    # types
+    "CertStatus",
+    "DbProject",
+    "HostService",
+    "DnsRecord",
+    "DomainStatus",
+    "InstanceRecord",
+    # errors
+    "ProvisioningError",
+    "ProvisioningTimeout",
+    "ProvisioningStep",
+    # interfaces
+    "DatabaseProvider",
+    "DnsProvider",
+    "HostProvider",
+]
