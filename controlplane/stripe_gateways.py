@@ -1,0 +1,148 @@
+"""Live Stripe SDK adapters for the billing gateways (BILLING-01).
+
+The real implementations of the injected :class:`~controlplane.billing.StripeGateway`
+(inbound webhook verification) and :class:`~controlplane.checkout.CheckoutGateway`
+(outbound Checkout / subscription changes). All Stripe-SDK contact is confined here so
+the rest of billing stays SDK-free and unit-testable; these thin wrappers are exercised
+by monkeypatching the SDK entry points (no live account needed for their logic) and are
+finally proven by an end-to-end smoke against a live key.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from typing import Any, cast
+
+import stripe
+
+from controlplane.billing import StripeSignatureError
+
+
+def _to_plain(value: Any) -> Any:
+    """Recursively convert Stripe objects (dict-like ``StripeObject``) to plain dicts.
+
+    The BillingService contract is ``dict[str, Any]``; a ``stripe.Event`` is a Mapping
+    of nested StripeObjects, so we deep-convert to detach from the SDK types.
+    """
+    if isinstance(value, Mapping):
+        return {k: _to_plain(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_to_plain(v) for v in value]
+    return value
+
+
+class StripeWebhookGateway:
+    """Verifies + parses inbound Stripe webhooks (``StripeGateway`` implementation)."""
+
+    def __init__(self, *, api_key: str, webhook_secret: str) -> None:
+        self._api_key = api_key
+        self._secret = webhook_secret
+
+    def construct_event(self, payload: bytes, sig_header: str) -> dict[str, Any]:
+        try:
+            event = stripe.Webhook.construct_event(  # type: ignore[no-untyped-call]
+                payload, sig_header, self._secret
+            )
+        except stripe.SignatureVerificationError as exc:  # bad/forged signature
+            raise StripeSignatureError(str(exc)) from exc
+        return cast("dict[str, Any]", _to_plain(event))
+
+
+class StripeCheckoutGateway:
+    """Creates Checkout sessions + changes subscriptions (``CheckoutGateway`` impl)."""
+
+    def __init__(self, *, api_key: str) -> None:
+        self._api_key = api_key
+
+    def subscription_session(
+        self,
+        *,
+        customer_id: str | None,
+        price_id: str,
+        success_url: str,
+        cancel_url: str,
+        metadata: dict[str, str],
+    ) -> str:
+        session = stripe.checkout.Session.create(
+            api_key=self._api_key,
+            mode="subscription",
+            customer=customer_id,  # type: ignore[arg-type]  # SDK stub types this str; Stripe omits None
+            line_items=[{"price": price_id, "quantity": 1}],
+            success_url=success_url,
+            cancel_url=cancel_url,
+            metadata=metadata,
+            # Carry the same metadata onto the subscription so subscription.* events
+            # (which don't see the Checkout session's metadata) can resolve the org.
+            subscription_data={"metadata": metadata},
+        )
+        return str(session.url)
+
+    def payment_session(
+        self,
+        *,
+        customer_id: str | None,
+        unit_amount_cents: int,
+        quantity: int,
+        product_name: str,
+        success_url: str,
+        cancel_url: str,
+        metadata: dict[str, str],
+    ) -> str:
+        session = stripe.checkout.Session.create(
+            api_key=self._api_key,
+            mode="payment",
+            customer=customer_id,  # type: ignore[arg-type]  # SDK stub types this str; Stripe omits None
+            line_items=[
+                {
+                    "price_data": {
+                        "currency": "usd",
+                        "unit_amount": unit_amount_cents,
+                        "product_data": {"name": product_name},
+                    },
+                    "quantity": quantity,
+                }
+            ],
+            success_url=success_url,
+            cancel_url=cancel_url,
+            metadata=metadata,
+        )
+        return str(session.url)
+
+    def update_subscription(self, *, subscription_id: str, price_id: str) -> None:
+        # Swap the subscription's single line item to the new price; Stripe prorates.
+        sub = stripe.Subscription.retrieve(subscription_id, api_key=self._api_key)
+        item_id = sub["items"]["data"][0]["id"]
+        stripe.Subscription.modify(
+            subscription_id,
+            api_key=self._api_key,
+            items=[{"id": item_id, "price": price_id}],
+            proration_behavior="create_prorations",
+        )
+
+
+# ── env wiring (for the deploy bootstrap) ────────────────────────────────────────
+
+_KEY_ENV = "STRIPE_SECRET_KEY"
+_WEBHOOK_SECRET_ENV = "STRIPE_WEBHOOK_SECRET"
+
+
+def webhook_gateway_from_env() -> StripeWebhookGateway | None:
+    """Build the webhook gateway from env, or None if either key is unset.
+
+    None means billing isn't configured — the ``/webhooks/stripe`` endpoint then
+    returns 503 (see ``main.configure``), so a fleet can run pre-billing without it.
+    """
+    key = os.getenv(_KEY_ENV)
+    secret = os.getenv(_WEBHOOK_SECRET_ENV)
+    if not key or not secret:
+        return None
+    return StripeWebhookGateway(api_key=key, webhook_secret=secret)
+
+
+def checkout_gateway_from_env() -> StripeCheckoutGateway | None:
+    """Build the Checkout gateway from ``STRIPE_SECRET_KEY``, or None if unset."""
+    key = os.getenv(_KEY_ENV)
+    if not key:
+        return None
+    return StripeCheckoutGateway(api_key=key)
