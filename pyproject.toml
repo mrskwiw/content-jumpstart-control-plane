@@ -40,3 +40,6 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+markers = [
+    "live: hits a real external API (opt-in; needs RUN_LIVE_SUPABASE=1 + credentials)",
+]
