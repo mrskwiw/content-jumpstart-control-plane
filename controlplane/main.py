@@ -11,7 +11,8 @@ live DB / instance.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
@@ -30,7 +31,18 @@ from controlplane.instance_writer import InstanceWriter
 from controlplane.models import Instance, Organization
 from controlplane.registry import RegistryService
 
-app = FastAPI(title="Content Jumpstart Control Plane", version="0.1.0")
+
+@asynccontextmanager
+async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
+    """Wire the app from deploy env at startup (no-op when DATABASE_URL is unset, so
+    tests that inject their own config are unaffected). Lazy import breaks the cycle."""
+    from controlplane.bootstrap import bootstrap_from_env
+
+    bootstrap_from_env(application)
+    yield
+
+
+app = FastAPI(title="Content Jumpstart Control Plane", version="0.1.0", lifespan=_lifespan)
 
 
 def configure(

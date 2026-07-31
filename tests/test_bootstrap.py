@@ -1,0 +1,73 @@
+"""Prod bootstrap — composes the app from env (secret store + gateways + writer_for)."""
+
+from __future__ import annotations
+
+from cryptography.fernet import Fernet
+from fastapi import FastAPI
+
+from controlplane.bootstrap import bootstrap, bootstrap_from_env
+
+
+def _env(monkeypatch):
+    monkeypatch.setenv("CONTROL_PLANE_SECRET_KEY", Fernet.generate_key().decode())
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test")
+    monkeypatch.setenv("STRIPE_WEBHOOK_SECRET", "whsec")
+    monkeypatch.setenv("STRIPE_CHECKOUT_SUCCESS_URL", "https://ok")
+    monkeypatch.setenv("STRIPE_CHECKOUT_CANCEL_URL", "https://no")
+
+
+def test_bootstrap_wires_all_capabilities(monkeypatch):
+    _env(monkeypatch)
+    app = FastAPI()
+    bootstrap(app, database_url="sqlite://")
+
+    st = app.state
+    assert st.session_factory is not None
+    assert callable(st.writer_for)
+    assert st.stripe_gateway is not None  # keys set
+    assert st.checkout_gateway is not None
+    assert st.grant_credits is not None
+    assert st.checkout_success_url == "https://ok"
+
+
+def test_bootstrap_writer_for_uses_the_secret_store(monkeypatch):
+    # writer_for resolves an instance's secret_ref through the encrypted store -> DSN.
+    _env(monkeypatch)
+    app = FastAPI()
+    bootstrap(app, database_url="sqlite://")
+
+    from types import SimpleNamespace
+
+    from controlplane.secrets import EncryptedDbSecretStore
+
+    # Seed a DSN into the same store the bootstrap built (same key + a fresh factory
+    # over the same in-memory DB isn't shareable, so assert via a co-built store).
+    store = EncryptedDbSecretStore.from_env(app.state.session_factory)
+    store.put("secret://slot-x", "sqlite://")  # a resolvable DSN
+    writer = app.state.writer_for(SimpleNamespace(id="i1", secret_ref="secret://slot-x"))
+    assert writer is not None  # composed an InstanceWriter from the stored secret
+
+
+def test_bootstrap_no_stripe_keys_degrades_to_none(monkeypatch):
+    monkeypatch.setenv("CONTROL_PLANE_SECRET_KEY", Fernet.generate_key().decode())
+    monkeypatch.delenv("STRIPE_SECRET_KEY", raising=False)
+    monkeypatch.delenv("STRIPE_WEBHOOK_SECRET", raising=False)
+    app = FastAPI()
+    bootstrap(app, database_url="sqlite://")
+    # No keys -> gateways None -> the billing endpoints 503 (still boots fine).
+    assert app.state.stripe_gateway is None
+    assert app.state.checkout_gateway is None
+
+
+def test_bootstrap_from_env_noops_without_database_url(monkeypatch):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    app = FastAPI()
+    assert bootstrap_from_env(app) is False
+
+
+def test_bootstrap_from_env_runs_with_database_url(monkeypatch):
+    _env(monkeypatch)
+    monkeypatch.setenv("DATABASE_URL", "sqlite://")
+    app = FastAPI()
+    assert bootstrap_from_env(app) is True
+    assert app.state.session_factory is not None

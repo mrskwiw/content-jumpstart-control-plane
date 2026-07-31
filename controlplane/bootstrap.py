@@ -1,0 +1,76 @@
+"""Production composition root — wire the control-plane app from the environment.
+
+The one place that reads deploy config (DATABASE_URL, the Fernet master key, the
+Stripe keys, the Checkout URLs) and injects the concrete implementations into the app
+via :func:`~controlplane.main.configure`. Everything downstream stays on the injected
+boundaries, so the whole system is testable without any of this.
+
+Called from the app's startup hook when ``DATABASE_URL`` is set (prod); tests configure
+the app themselves and this no-ops.
+"""
+
+from __future__ import annotations
+
+import os
+
+from fastapi import FastAPI
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+
+from controlplane.billing import grant_credits_for
+from controlplane.db import create_all
+from controlplane.main import configure
+from controlplane.models import Instance
+from controlplane.secrets import (
+    EncryptedDbSecretStore,
+    SecretStoreError,
+    instance_writer_for,
+)
+from controlplane.stripe_gateways import (
+    checkout_gateway_from_env,
+    webhook_gateway_from_env,
+)
+
+
+def bootstrap(app: FastAPI, *, database_url: str) -> None:
+    """Compose the app: DB session factory, secret-store-backed writer_for, gateways.
+
+    Idempotent per app (safe to call once at startup). Requires the Fernet master key
+    (``CONTROL_PLANE_SECRET_KEY``) via the secret store; the Stripe capabilities degrade
+    to 503 if their keys are unset (see :func:`configure`).
+    """
+    engine = create_engine(database_url, future=True)
+    create_all(engine)  # tables (Alembic owns migrations in prod; this is a safety net)
+    session_factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False, future=True)
+
+    store = EncryptedDbSecretStore.from_env(session_factory)
+
+    def writer_for(instance: Instance):  # type: ignore[no-untyped-def]
+        ref = instance.secret_ref
+        if ref is None:
+            raise SecretStoreError(f"instance {instance.id} has no secret_ref")
+        return instance_writer_for(store, ref)
+
+    configure(
+        app,
+        session_factory=session_factory,
+        writer_for=writer_for,
+        stripe_gateway=webhook_gateway_from_env(),
+        grant_credits=grant_credits_for(writer_for),
+        checkout_gateway=checkout_gateway_from_env(),
+        checkout_success_url=os.getenv("STRIPE_CHECKOUT_SUCCESS_URL", ""),
+        checkout_cancel_url=os.getenv("STRIPE_CHECKOUT_CANCEL_URL", ""),
+    )
+
+
+def bootstrap_from_env(app: FastAPI) -> bool:
+    """Bootstrap from ``DATABASE_URL`` if set; return whether it ran.
+
+    Returns False (no-op) when ``DATABASE_URL`` is unset — the signal that the app is
+    being configured some other way (e.g. tests injecting their own fakes).
+    """
+    url = os.getenv("DATABASE_URL")
+    if not url:
+        return False
+    bootstrap(app, database_url=url)
+    return True
