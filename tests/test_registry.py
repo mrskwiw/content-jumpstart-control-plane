@@ -178,3 +178,39 @@ def test_instance_model_defaults(session: Session) -> None:
     assert inst.id  # uuid default
     assert inst.state == InstanceState.PROVISIONING.value
     assert inst.db_provider == "supabase"
+
+
+# ── control-plane bearer token ──────────────────────────────────────────────────
+
+
+def test_issue_and_resolve_control_plane_token(session):
+    reg = RegistryService(session)
+    org = reg.create_organization(name="Acme", billing_email="a@acme.com")
+
+    token = reg.issue_control_plane_token(org.id)
+
+    assert token and len(token) >= 32
+    resolved = reg.get_organization_by_control_plane_token(token)
+    assert resolved is not None and resolved.id == org.id
+    # Only the hash is stored, never the raw token.
+    assert session.get(type(org), org.id).control_plane_token_hash != token
+
+
+def test_control_plane_token_wrong_or_empty_resolves_none(session):
+    reg = RegistryService(session)
+    org = reg.create_organization(name="Acme", billing_email="a@acme.com")
+    reg.issue_control_plane_token(org.id)
+
+    assert reg.get_organization_by_control_plane_token("wrong-token") is None
+    assert reg.get_organization_by_control_plane_token("") is None
+
+
+def test_reissue_control_plane_token_invalidates_old(session):
+    reg = RegistryService(session)
+    org = reg.create_organization(name="Acme", billing_email="a@acme.com")
+    old = reg.issue_control_plane_token(org.id)
+    new = reg.issue_control_plane_token(org.id)
+
+    assert new != old
+    assert reg.get_organization_by_control_plane_token(old) is None  # rotated out
+    assert reg.get_organization_by_control_plane_token(new).id == org.id

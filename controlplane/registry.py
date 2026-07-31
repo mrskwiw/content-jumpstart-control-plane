@@ -9,6 +9,8 @@ provisioned slot's cloud identifiers comes from a provisioning
 
 from __future__ import annotations
 
+import hashlib
+import secrets
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -42,6 +44,11 @@ _VALID_TRANSITIONS: dict[InstanceState, frozenset[InstanceState]] = {
     InstanceState.FAILED: frozenset({InstanceState.DEPROVISIONING, InstanceState.DEPROVISIONED}),
     InstanceState.DEPROVISIONED: frozenset(),
 }
+
+
+def _token_hash(token: str) -> str:
+    """SHA-256 hex of a control-plane bearer token (indexed lookup key)."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 class RegistryError(Exception):
@@ -226,6 +233,31 @@ class RegistryService:
             org.status = status.value
         self.session.commit()
         return org
+
+    # ── control-plane access token (per-instance bearer) ───────────────────────
+    def issue_control_plane_token(self, organization_id: str) -> str:
+        """Generate a per-instance bearer token, store its SHA-256, return the RAW token.
+
+        The raw token is shown once (surfaced to the instance to hold as
+        ``CONTROL_PLANE_TOKEN``); only its hash is persisted.
+        """
+        org = self.session.get(Organization, organization_id)
+        if org is None:
+            raise RegistryError(f"unknown organization: {organization_id}")
+        token = secrets.token_urlsafe(32)  # 256-bit
+        org.control_plane_token_hash = _token_hash(token)
+        self.session.commit()
+        return token
+
+    def get_organization_by_control_plane_token(self, token: str) -> Organization | None:
+        """Resolve the org a bearer token belongs to (indexed SHA-256 lookup)."""
+        if not token:
+            return None
+        return (
+            self.session.query(Organization)
+            .filter(Organization.control_plane_token_hash == _token_hash(token))
+            .one_or_none()
+        )
 
     # ── audit ────────────────────────────────────────────────────────────────
     def record_event(

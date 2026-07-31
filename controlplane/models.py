@@ -82,6 +82,12 @@ class Organization(Base):
     plan_id: Mapped[str | None] = mapped_column(ForeignKey("plans.id"), default=None)
     stripe_customer_id: Mapped[str | None] = mapped_column(String(128), default=None)
     stripe_subscription_id: Mapped[str | None] = mapped_column(String(128), default=None)
+    # SHA-256 hex of the per-instance control-plane bearer token (the instance sends
+    # the raw token; we look it up by hash — indexed, high-entropy token so a fast
+    # hash is safe, unlike a low-entropy password which would need bcrypt).
+    control_plane_token_hash: Mapped[str | None] = mapped_column(
+        String(64), default=None, index=True
+    )
     created_at: Mapped[datetime] = mapped_column(default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(default=_utcnow, onupdate=_utcnow)
 
