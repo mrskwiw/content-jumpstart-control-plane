@@ -215,3 +215,17 @@ def test_billing_stub_enabled_flag(monkeypatch):
     assert billing_stub_enabled() is False
     monkeypatch.delenv("BILLING_STUB", raising=False)
     assert billing_stub_enabled() is False
+
+
+def test_billing_stub_hard_refused_in_production(monkeypatch):
+    from controlplane.stripe_gateways import billing_stub_enabled
+
+    monkeypatch.setenv("BILLING_STUB", "true")
+    # ENVIRONMENT=production must HARD-refuse the stub, even with BILLING_STUB=true.
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    assert billing_stub_enabled() is False
+    monkeypatch.setenv("ENVIRONMENT", "PRODUCTION")  # case-insensitive
+    assert billing_stub_enabled() is False
+    # Non-production allows it.
+    monkeypatch.setenv("ENVIRONMENT", "staging")
+    assert billing_stub_enabled() is True

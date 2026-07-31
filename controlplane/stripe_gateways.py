@@ -157,7 +157,16 @@ class StubCheckoutGateway:
 
 
 def billing_stub_enabled() -> bool:
-    """Whether to use the no-Stripe stub gateways (``BILLING_STUB`` truthy)."""
+    """Whether to use the no-Stripe stub gateways (``BILLING_STUB`` truthy).
+
+    HARD SAFETY GUARD: the stub webhook accepts any JSON as a valid event with NO
+    signature check — an unauthenticated credit-grant path. It is therefore REFUSED
+    whenever ``ENVIRONMENT=production``, no matter what ``BILLING_STUB`` says, so a
+    misconfigured prod deploy can never silently expose it. Use it only on throwaway
+    non-production deploys for testing the flow without a Stripe account.
+    """
+    if os.getenv("ENVIRONMENT", "").strip().lower() == "production":
+        return False
     return os.getenv(_STUB_ENV, "").strip().lower() in ("1", "true", "yes")
 
 
