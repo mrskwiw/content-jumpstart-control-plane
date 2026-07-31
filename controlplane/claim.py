@@ -76,12 +76,19 @@ def claim_slot(
     org = registry.create_organization(name=org_name, billing_email=billing_email, plan_id=plan_id)
     registry.claim(inst.id, org.id)  # AVAILABLE → CLAIMING → ASSIGNED
 
+    # Per-instance control-plane token (BILLING-01 auth): issued once here and written
+    # into the instance's own config so it can authenticate calls to the control plane
+    # (checkout/upgrade). Only its hash is kept in the registry; delivering it via
+    # instance_config avoids ever caching the raw secret in the /claim response.
+    control_plane_token = registry.issue_control_plane_token(org.id)
+
     writer = writer_for(inst)
     admin_uid = writer.seed_admin(email=admin_email, password=admin_password)
 
     writer.set_instance_config("plan_id", plan_id)
     writer.set_instance_config("account_state", "trial" if trial else "active")
     writer.set_instance_config("monthly_credit_allowance", str(monthly_allowance))
+    writer.set_instance_config("control_plane_token", control_plane_token)
     if inst.subdomain_fqdn:
         writer.set_instance_config("canonical_domain", inst.subdomain_fqdn)
 

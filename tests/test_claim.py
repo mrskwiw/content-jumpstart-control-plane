@@ -198,3 +198,16 @@ def test_idempotent_claim_replay_returns_cached_without_second_slot(registry):
     # exactly one slot consumed; the other is still available
     remaining = registry.next_available()
     assert remaining is not None
+
+
+def test_claim_issues_control_plane_token_to_instance(registry):
+    _provision_available_slot(registry)
+    writer = FakeWriter()
+    result = _claim(registry, writer)
+
+    # The token is written into the instance's own config for it to use as bearer...
+    token = writer.config["control_plane_token"]
+    assert token
+    # ...and resolves back to the claimed org (only its hash is stored in the registry).
+    org = registry.get_organization_by_control_plane_token(token)
+    assert org is not None and org.id == result.organization_id
