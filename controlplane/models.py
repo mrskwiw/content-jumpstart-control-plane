@@ -163,3 +163,18 @@ class IdempotencyKey(Base):
     key: Mapped[str] = mapped_column(String(255), primary_key=True)
     result: Mapped[dict[str, Any] | None] = mapped_column(JSON, default=None)
     created_at: Mapped[datetime] = mapped_column(default=_utcnow)
+
+
+class Secret(Base):
+    """An encrypted-at-rest secret (an instance DSN), keyed by its ``secret_ref``.
+
+    Ciphertext only — never the plaintext DSN (spec-control-plane.md §9). Encryption
+    is Fernet with a master key held outside the DB (env / KMS).
+    """
+
+    __tablename__ = "secrets"
+
+    ref: Mapped[str] = mapped_column(String(255), primary_key=True)
+    ciphertext: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(default=_utcnow, onupdate=_utcnow)

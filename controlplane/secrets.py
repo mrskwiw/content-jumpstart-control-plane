@@ -14,13 +14,24 @@ store, never a plaintext DSN.
 
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+import os
+from collections.abc import Callable
+from typing import Any, Protocol, runtime_checkable
+
+from cryptography.fernet import Fernet, InvalidToken
 
 from controlplane.instance_writer import InstanceWriter
+from controlplane.models import Secret
+
+_MASTER_KEY_ENV = "CONTROL_PLANE_SECRET_KEY"
 
 
 class SecretNotFoundError(KeyError):
     """No secret stored for the given ref."""
+
+
+class SecretStoreError(RuntimeError):
+    """A secret could not be decrypted — usually a wrong/rotated master key."""
 
 
 @runtime_checkable
@@ -47,6 +58,56 @@ class InMemorySecretStore:
 
     def delete(self, ref: str) -> None:
         self._data.pop(ref, None)
+
+
+class EncryptedDbSecretStore:
+    """Production store: secrets encrypted-at-rest in the control-plane DB (Fernet).
+
+    The master key lives OUTSIDE the DB (env / KMS), so a DB dump alone never exposes
+    a DSN. ``session_factory`` is the same one the app uses; each op is its own short
+    transaction. A decrypt failure (wrong/rotated key) raises :class:`SecretStoreError`
+    — loud, never silently treated as "not found".
+    """
+
+    def __init__(self, *, session_factory: Callable[[], Any], fernet_key: str | bytes) -> None:
+        self._sf = session_factory
+        key = fernet_key.encode() if isinstance(fernet_key, str) else fernet_key
+        self._fernet = Fernet(key)
+
+    @classmethod
+    def from_env(cls, session_factory: Callable[[], Any]) -> EncryptedDbSecretStore:
+        key = os.getenv(_MASTER_KEY_ENV)
+        if not key:
+            raise SecretStoreError(f"{_MASTER_KEY_ENV} is not set")
+        return cls(session_factory=session_factory, fernet_key=key)
+
+    def put(self, ref: str, secret: str) -> None:
+        token = self._fernet.encrypt(secret.encode("utf-8")).decode("ascii")
+        with self._sf() as session:
+            row = session.get(Secret, ref)
+            if row is None:
+                session.add(Secret(ref=ref, ciphertext=token))
+            else:
+                row.ciphertext = token
+            session.commit()
+
+    def get(self, ref: str) -> str:
+        with self._sf() as session:
+            row = session.get(Secret, ref)
+            if row is None:
+                raise SecretNotFoundError(ref)
+            ciphertext = row.ciphertext
+        try:
+            return self._fernet.decrypt(ciphertext.encode("ascii")).decode("utf-8")
+        except InvalidToken as exc:
+            raise SecretStoreError(f"cannot decrypt secret {ref!r} — wrong master key?") from exc
+
+    def delete(self, ref: str) -> None:
+        with self._sf() as session:
+            row = session.get(Secret, ref)
+            if row is not None:
+                session.delete(row)
+                session.commit()
 
 
 def instance_writer_for(store: SecretStore, secret_ref: str) -> InstanceWriter:
