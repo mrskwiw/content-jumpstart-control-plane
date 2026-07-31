@@ -1,0 +1,30 @@
+# Render Blueprint for the Content Jumpstart control plane.
+# The app self-creates its schema on boot (create_all); no migration step needed.
+databases:
+  - name: control-plane-db
+    databaseName: controlplane
+    user: controlplane
+    plan: free
+
+services:
+  - type: web
+    name: content-jumpstart-control-plane
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn controlplane.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: control-plane-db
+          property: connectionString
+      - key: CONTROL_PLANE_SECRET_KEY   # a Fernet key — set in the dashboard/API
+        sync: false
+      - key: BILLING_STUB               # "true" to run billing without a Stripe account
+        value: "true"
+      - key: STRIPE_CHECKOUT_SUCCESS_URL
+        value: "https://example.com/billing/ok"
+      - key: STRIPE_CHECKOUT_CANCEL_URL
+        value: "https://example.com/billing/cancel"
+      # STRIPE_SECRET_KEY / STRIPE_WEBHOOK_SECRET omitted -> real gateways only when set

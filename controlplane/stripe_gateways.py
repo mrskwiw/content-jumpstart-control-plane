@@ -10,6 +10,7 @@ finally proven by an end-to-end smoke against a live key.
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Mapping
 from typing import Any, cast
@@ -17,6 +18,8 @@ from typing import Any, cast
 import stripe
 
 from controlplane.billing import StripeSignatureError
+
+_STUB_ENV = "BILLING_STUB"
 
 
 def _to_plain(value: Any) -> Any:
@@ -119,6 +122,43 @@ class StripeCheckoutGateway:
             items=[{"id": item_id, "price": price_id}],
             proration_behavior="create_prorations",
         )
+
+
+# ── stub gateways (BILLING_STUB — no Stripe account needed) ─────────────────────
+
+
+class StubWebhookGateway:
+    """No-Stripe webhook gateway: treats the raw JSON body AS the event, no signature
+    check. Lets the full billing flow (event → credit grant) be exercised live without
+    a Stripe account. A non-JSON body raises StripeSignatureError so the endpoint 400s.
+    """
+
+    def construct_event(self, payload: bytes, sig_header: str) -> dict[str, Any]:
+        try:
+            data = json.loads(payload.decode("utf-8") if isinstance(payload, bytes) else payload)
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise StripeSignatureError("stub: payload is not valid JSON") from exc
+        if not isinstance(data, dict):
+            raise StripeSignatureError("stub: event must be a JSON object")
+        return cast("dict[str, Any]", data)
+
+
+class StubCheckoutGateway:
+    """No-Stripe checkout gateway: returns deterministic stub URLs, makes no API call."""
+
+    def subscription_session(self, **kwargs: Any) -> str:
+        return "https://stub.checkout.local/subscription"
+
+    def payment_session(self, **kwargs: Any) -> str:
+        return "https://stub.checkout.local/topup"
+
+    def update_subscription(self, **kwargs: Any) -> None:
+        return None
+
+
+def billing_stub_enabled() -> bool:
+    """Whether to use the no-Stripe stub gateways (``BILLING_STUB`` truthy)."""
+    return os.getenv(_STUB_ENV, "").strip().lower() in ("1", "true", "yes")
 
 
 # ── env wiring (for the deploy bootstrap) ────────────────────────────────────────

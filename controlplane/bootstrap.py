@@ -12,6 +12,7 @@ the app themselves and this no-ops.
 from __future__ import annotations
 
 import os
+from typing import Any
 
 from fastapi import FastAPI
 from sqlalchemy import create_engine
@@ -27,9 +28,20 @@ from controlplane.secrets import (
     instance_writer_for,
 )
 from controlplane.stripe_gateways import (
+    StubCheckoutGateway,
+    StubWebhookGateway,
+    billing_stub_enabled,
     checkout_gateway_from_env,
     webhook_gateway_from_env,
 )
+
+
+def _normalize_db_url(url: str) -> str:
+    """Render (and some hosts) hand out ``postgres://`` — SQLAlchemy 2.0 needs
+    ``postgresql://``. Normalize so the engine builds."""
+    if url.startswith("postgres://"):
+        return "postgresql://" + url[len("postgres://") :]
+    return url
 
 
 def bootstrap(app: FastAPI, *, database_url: str) -> None:
@@ -39,7 +51,7 @@ def bootstrap(app: FastAPI, *, database_url: str) -> None:
     (``CONTROL_PLANE_SECRET_KEY``) via the secret store; the Stripe capabilities degrade
     to 503 if their keys are unset (see :func:`configure`).
     """
-    engine = create_engine(database_url, future=True)
+    engine = create_engine(_normalize_db_url(database_url), future=True)
     create_all(engine)  # tables (Alembic owns migrations in prod; this is a safety net)
     session_factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False, future=True)
 
@@ -51,13 +63,23 @@ def bootstrap(app: FastAPI, *, database_url: str) -> None:
             raise SecretStoreError(f"instance {instance.id} has no secret_ref")
         return instance_writer_for(store, ref)
 
+    # BILLING_STUB swaps in no-Stripe gateways so the billing flow can be exercised
+    # live without a Stripe account (webhook body IS the event; checkout returns stub
+    # URLs). Otherwise the real SDK gateways are built from the Stripe env keys.
+    if billing_stub_enabled():
+        webhook_gw: Any = StubWebhookGateway()
+        checkout_gw: Any = StubCheckoutGateway()
+    else:
+        webhook_gw = webhook_gateway_from_env()
+        checkout_gw = checkout_gateway_from_env()
+
     configure(
         app,
         session_factory=session_factory,
         writer_for=writer_for,
-        stripe_gateway=webhook_gateway_from_env(),
+        stripe_gateway=webhook_gw,
         grant_credits=grant_credits_for(writer_for),
-        checkout_gateway=checkout_gateway_from_env(),
+        checkout_gateway=checkout_gw,
         checkout_success_url=os.getenv("STRIPE_CHECKOUT_SUCCESS_URL", ""),
         checkout_cancel_url=os.getenv("STRIPE_CHECKOUT_CANCEL_URL", ""),
     )

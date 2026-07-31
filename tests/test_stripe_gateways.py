@@ -173,3 +173,45 @@ def test_checkout_gateway_from_env(monkeypatch):
     assert checkout_gateway_from_env() is None
     monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test")
     assert isinstance(checkout_gateway_from_env(), StripeCheckoutGateway)
+
+
+# ── stub gateways (BILLING_STUB) ─────────────────────────────────────────────────
+
+
+def test_stub_webhook_treats_json_body_as_event():
+    from controlplane.stripe_gateways import StubWebhookGateway
+
+    gw = StubWebhookGateway()
+    body = b'{"id": "evt_1", "type": "invoice.paid", "data": {"object": {"customer": "cus_1"}}}'
+    event = gw.construct_event(body, "ignored-sig")
+    assert event["id"] == "evt_1"
+    assert event["data"]["object"]["customer"] == "cus_1"
+
+
+def test_stub_webhook_bad_json_raises_signature_error():
+    from controlplane.stripe_gateways import StubWebhookGateway
+
+    with pytest.raises(StripeSignatureError):
+        StubWebhookGateway().construct_event(b"not json", "s")
+    with pytest.raises(StripeSignatureError):
+        StubWebhookGateway().construct_event(b'"a string not an object"', "s")
+
+
+def test_stub_checkout_returns_urls():
+    from controlplane.stripe_gateways import StubCheckoutGateway
+
+    gw = StubCheckoutGateway()
+    assert gw.subscription_session(customer_id="c").startswith("https://stub.checkout")
+    assert gw.payment_session(customer_id="c").startswith("https://stub.checkout")
+    assert gw.update_subscription(subscription_id="s", price_id="p") is None
+
+
+def test_billing_stub_enabled_flag(monkeypatch):
+    from controlplane.stripe_gateways import billing_stub_enabled
+
+    monkeypatch.setenv("BILLING_STUB", "true")
+    assert billing_stub_enabled() is True
+    monkeypatch.setenv("BILLING_STUB", "0")
+    assert billing_stub_enabled() is False
+    monkeypatch.delenv("BILLING_STUB", raising=False)
+    assert billing_stub_enabled() is False

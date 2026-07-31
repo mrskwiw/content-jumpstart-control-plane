@@ -71,3 +71,26 @@ def test_bootstrap_from_env_runs_with_database_url(monkeypatch):
     app = FastAPI()
     assert bootstrap_from_env(app) is True
     assert app.state.session_factory is not None
+
+
+def test_bootstrap_stub_mode_uses_stub_gateways(monkeypatch):
+    from controlplane.stripe_gateways import StubCheckoutGateway, StubWebhookGateway
+
+    monkeypatch.setenv("CONTROL_PLANE_SECRET_KEY", Fernet.generate_key().decode())
+    monkeypatch.setenv("BILLING_STUB", "true")
+    # No Stripe keys at all — stub mode still wires working gateways.
+    monkeypatch.delenv("STRIPE_SECRET_KEY", raising=False)
+    monkeypatch.delenv("STRIPE_WEBHOOK_SECRET", raising=False)
+    app = FastAPI()
+    bootstrap(app, database_url="sqlite://")
+
+    assert isinstance(app.state.stripe_gateway, StubWebhookGateway)
+    assert isinstance(app.state.checkout_gateway, StubCheckoutGateway)
+
+
+def test_normalize_db_url():
+    from controlplane.bootstrap import _normalize_db_url
+
+    assert _normalize_db_url("postgres://u:p@h/db") == "postgresql://u:p@h/db"
+    assert _normalize_db_url("postgresql://u:p@h/db") == "postgresql://u:p@h/db"
+    assert _normalize_db_url("sqlite://") == "sqlite://"
