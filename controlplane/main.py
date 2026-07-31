@@ -23,10 +23,11 @@ from controlplane.billing import (
     StripeGateway,
     StripeSignatureError,
 )
+from controlplane.checkout import CheckoutError, CheckoutGateway, CheckoutService
 from controlplane.claim import NoAvailableSlotError
 from controlplane.claim_service import UnknownPlanError, run_claim
 from controlplane.instance_writer import InstanceWriter
-from controlplane.models import Instance
+from controlplane.models import Instance, Organization
 from controlplane.registry import RegistryService
 
 app = FastAPI(title="Content Jumpstart Control Plane", version="0.1.0")
@@ -39,16 +40,23 @@ def configure(
     writer_for: Callable[[Instance], InstanceWriter],
     stripe_gateway: StripeGateway | None = None,
     grant_credits: GrantCredits | None = None,
+    checkout_gateway: CheckoutGateway | None = None,
+    checkout_success_url: str = "",
+    checkout_cancel_url: str = "",
 ) -> None:
     """Wire the registry session factory + instance-writer resolver into the app.
 
-    ``stripe_gateway`` + ``grant_credits`` enable the Stripe webhook endpoint; when
-    unset (e.g. no billing configured yet) the endpoint returns 503.
+    ``stripe_gateway`` + ``grant_credits`` enable the Stripe webhook endpoint;
+    ``checkout_gateway`` (+ success/cancel URLs) enables the checkout endpoints. When
+    a capability's deps are unset the corresponding endpoint returns 503.
     """
     application.state.session_factory = session_factory
     application.state.writer_for = writer_for
     application.state.stripe_gateway = stripe_gateway
     application.state.grant_credits = grant_credits
+    application.state.checkout_gateway = checkout_gateway
+    application.state.checkout_success_url = checkout_success_url
+    application.state.checkout_cancel_url = checkout_cancel_url
 
 
 @app.get("/health")
@@ -131,3 +139,90 @@ async def stripe_webhook(request: Request) -> dict[str, Any]:
             return service.handle_webhook(payload, sig_header)
         except StripeSignatureError as exc:
             raise HTTPException(status_code=400, detail="Invalid Stripe signature") from exc
+
+
+# ── Checkout endpoints (per-instance bearer token auth) ─────────────────────────
+
+
+class SubscriptionCheckoutRequest(BaseModel):
+    plan_id: str
+    annual: bool = False
+
+
+class TopupCheckoutRequest(BaseModel):
+    credits: int
+
+
+class ChangePlanRequest(BaseModel):
+    plan_id: str
+    annual: bool = False
+
+
+class CheckoutUrlResponse(BaseModel):
+    checkout_url: str
+
+
+def _authenticated_org(registry: RegistryService, request: Request) -> Organization:
+    """Resolve the org from the ``Authorization: Bearer <token>`` header (401 if bad)."""
+    header = request.headers.get("Authorization", "")
+    token = header[7:].strip() if header.startswith("Bearer ") else ""
+    org = registry.get_organization_by_control_plane_token(token)
+    if org is None:
+        raise HTTPException(status_code=401, detail="Invalid or missing control-plane token")
+    return org
+
+
+def _checkout_service(request: Request, registry: RegistryService) -> CheckoutService:
+    gateway: CheckoutGateway | None = request.app.state.checkout_gateway
+    if gateway is None:
+        raise HTTPException(status_code=503, detail="Checkout is not configured")
+    return CheckoutService(
+        registry=registry,
+        gateway=gateway,
+        success_url=request.app.state.checkout_success_url,
+        cancel_url=request.app.state.checkout_cancel_url,
+    )
+
+
+@app.post("/checkout/subscription", response_model=CheckoutUrlResponse)
+def create_subscription_checkout(
+    body: SubscriptionCheckoutRequest, request: Request
+) -> CheckoutUrlResponse:
+    """Start a subscription Checkout for the authenticated org's chosen plan."""
+    with request.app.state.session_factory() as session:
+        registry = RegistryService(session)
+        org = _authenticated_org(registry, request)
+        service = _checkout_service(request, registry)
+        try:
+            url = service.subscription_checkout(org.id, body.plan_id, annual=body.annual)
+        except CheckoutError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return CheckoutUrlResponse(checkout_url=url)
+
+
+@app.post("/checkout/topup", response_model=CheckoutUrlResponse)
+def create_topup_checkout(body: TopupCheckoutRequest, request: Request) -> CheckoutUrlResponse:
+    """Start a one-time credit top-up Checkout for the authenticated org."""
+    with request.app.state.session_factory() as session:
+        registry = RegistryService(session)
+        org = _authenticated_org(registry, request)
+        service = _checkout_service(request, registry)
+        try:
+            url = service.topup_checkout(org.id, body.credits)
+        except CheckoutError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return CheckoutUrlResponse(checkout_url=url)
+
+
+@app.post("/checkout/change-plan")
+def change_plan(body: ChangePlanRequest, request: Request) -> dict[str, str]:
+    """Upgrade/downgrade the authenticated org's live subscription (Stripe prorates)."""
+    with request.app.state.session_factory() as session:
+        registry = RegistryService(session)
+        org = _authenticated_org(registry, request)
+        service = _checkout_service(request, registry)
+        try:
+            service.change_plan(org.id, body.plan_id, annual=body.annual)
+        except CheckoutError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"status": "plan_changed", "plan_id": body.plan_id}
