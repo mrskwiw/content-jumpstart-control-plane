@@ -22,6 +22,7 @@ from controlplane.billing import grant_credits_for
 from controlplane.db import create_all
 from controlplane.main import configure
 from controlplane.models import Instance
+from controlplane.plans import seed_plans
 from controlplane.secrets import (
     EncryptedDbSecretStore,
     SecretStoreError,
@@ -54,6 +55,11 @@ def bootstrap(app: FastAPI, *, database_url: str) -> None:
     engine = create_engine(_normalize_db_url(database_url), future=True)
     create_all(engine)  # tables (Alembic owns migrations in prod; this is a safety net)
     session_factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False, future=True)
+
+    # Seed the canonical plans (idempotent) so the fleet always has Starter/Freelancer/
+    # Agency — a claim/checkout for a plan_id needs the row to exist.
+    with session_factory() as session:
+        seed_plans(session)
 
     store = EncryptedDbSecretStore.from_env(session_factory)
 

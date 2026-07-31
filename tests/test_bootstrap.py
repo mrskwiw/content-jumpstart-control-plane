@@ -88,6 +88,20 @@ def test_bootstrap_stub_mode_uses_stub_gateways(monkeypatch):
     assert isinstance(app.state.checkout_gateway, StubCheckoutGateway)
 
 
+def test_bootstrap_seeds_plans(monkeypatch):
+    # Live test caught this: tables were created but plans weren't seeded, so a claim
+    # for "starter" 400'd with Unknown plan. Bootstrap must seed the canonical plans.
+    _env(monkeypatch)
+    app = FastAPI()
+    bootstrap(app, database_url="sqlite://")
+
+    from controlplane.models import Plan
+
+    with app.state.session_factory() as s:
+        assert s.get(Plan, "starter") is not None
+        assert s.get(Plan, "agency") is not None
+
+
 def test_normalize_db_url():
     from controlplane.bootstrap import _normalize_db_url
 
