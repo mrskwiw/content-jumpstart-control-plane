@@ -102,6 +102,36 @@ def test_bootstrap_seeds_plans(monkeypatch):
         assert s.get(Plan, "agency") is not None
 
 
+def test_bootstrap_wires_refill_and_admin_token(monkeypatch):
+    # Provisioning creds set + fake providers ⇒ refill_runner wired; admin token passes through.
+    _env(monkeypatch)
+    for k, v in {
+        "RENDER_API_KEY": "rk",
+        "RENDER_WORKSPACE_ID": "tea",
+        "RENDER_REPO": "https://github.com/acme/app",
+        "SUPABASE_ACCESS_TOKEN": "sbp",
+        "SUPABASE_DB_ORG_SHARDS": "org1",
+        "CLOUDFLARE_DNS_API_TOKEN": "cf",
+        "CLOUDFLARE_ZONE_ID": "z",
+        "CONTROL_PLANE_ADMIN_TOKEN": "admin-tok",
+    }.items():
+        monkeypatch.setenv(k, v)
+
+    app = FastAPI()
+    bootstrap(app, database_url="sqlite://")
+    assert app.state.refill_runner is not None
+    assert app.state.admin_token == "admin-tok"
+
+
+def test_bootstrap_refill_none_without_provisioning_creds(monkeypatch):
+    _env(monkeypatch)
+    for k in ("RENDER_API_KEY", "RENDER_WORKSPACE_ID", "RENDER_REPO", "SUPABASE_DB_ORG_SHARDS"):
+        monkeypatch.delenv(k, raising=False)
+    app = FastAPI()
+    bootstrap(app, database_url="sqlite://")
+    assert app.state.refill_runner is None  # /admin/refill will 503
+
+
 def test_normalize_db_url():
     from controlplane.bootstrap import _normalize_db_url
 

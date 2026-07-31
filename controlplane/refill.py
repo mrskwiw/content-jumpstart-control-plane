@@ -19,10 +19,11 @@ from collections.abc import Callable
 
 from controlplane.models import InstanceState
 from controlplane.registry import RegistryService
+from controlplane.secrets import SecretStore
 from provisioning.config import PlatformConfig, SlotSpec
 from provisioning.errors import ProvisioningError
 from provisioning.interfaces import DatabaseProvider, DnsProvider, HostProvider
-from provisioning.orchestrator import provision_or_reap
+from provisioning.orchestrator import deprovision_instance, provision_or_reap
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,7 @@ def refill_pool(
     host: HostProvider,
     dns: DnsProvider,
     shard_picker: Callable[[], str | None],
+    secret_store: SecretStore | None = None,
     make_slot_id: Callable[[], str] = _new_slot_id,
     max_attempts: int | None = None,
 ) -> int:
@@ -50,6 +52,13 @@ def refill_pool(
 
     Bounded by ``max_attempts`` (default ``target * 3``) so repeated provisioning
     failures surface as a stalled pool + logs rather than an infinite loop.
+
+    ``secret_store`` receives each slot's provisioned DSN under its ``secret_ref``
+    *before* the slot is recorded AVAILABLE — the claim flow later resolves that ref
+    back to an :class:`InstanceWriter`, so a slot with no stored DSN is unclaimable.
+    If the store write fails, the just-provisioned cloud resources are reaped and the
+    slot is marked FAILED rather than left AVAILABLE-but-unusable. It is optional only
+    so existing tests can omit it; production always injects one.
     """
     added = 0
     attempts = 0
@@ -79,7 +88,24 @@ def refill_pool(
             logger.warning("pool provision failed slot=%s step=%s", slot_id, exc.step.value)
             continue
 
-        registry.record_provisioned(inst.id, record, secret_ref=f"secret://{slot_id}/dsn")
+        secret_ref = f"secret://{slot_id}/dsn"
+        if secret_store is not None:
+            dsn = record.db_connection_string or ""
+            try:
+                secret_store.put(secret_ref, dsn)
+            except Exception as exc:  # noqa: BLE001 — any store failure ⇒ reap, don't strand
+                registry.mark_failed(inst.id, f"secret store write failed: {exc}")
+                registry.record_event(
+                    "provision_failed", instance_id=inst.id, detail={"step": "store_secret"}
+                )
+                try:
+                    deprovision_instance(record, db, host, dns)
+                except ProvisioningError:
+                    logger.error("reap after secret-store failure INCOMPLETE slot=%s", slot_id)
+                logger.error("secret-store write failed slot=%s — slot reaped", slot_id)
+                continue
+
+        registry.record_provisioned(inst.id, record, secret_ref=secret_ref)
         registry.record_event("pool_available", instance_id=inst.id)
         added += 1
 

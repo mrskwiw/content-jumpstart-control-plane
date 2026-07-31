@@ -11,6 +11,7 @@ live DB / instance.
 
 from __future__ import annotations
 
+import secrets as _secrets
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
@@ -55,12 +56,15 @@ def configure(
     checkout_gateway: CheckoutGateway | None = None,
     checkout_success_url: str = "",
     checkout_cancel_url: str = "",
+    refill_runner: Callable[[int], int] | None = None,
+    admin_token: str = "",
 ) -> None:
     """Wire the registry session factory + instance-writer resolver into the app.
 
     ``stripe_gateway`` + ``grant_credits`` enable the Stripe webhook endpoint;
-    ``checkout_gateway`` (+ success/cancel URLs) enables the checkout endpoints. When
-    a capability's deps are unset the corresponding endpoint returns 503.
+    ``checkout_gateway`` (+ success/cancel URLs) enables the checkout endpoints;
+    ``refill_runner`` (+ ``admin_token``) enables ``POST /admin/refill``. When a
+    capability's deps are unset the corresponding endpoint returns 503.
     """
     application.state.session_factory = session_factory
     application.state.writer_for = writer_for
@@ -69,6 +73,8 @@ def configure(
     application.state.checkout_gateway = checkout_gateway
     application.state.checkout_success_url = checkout_success_url
     application.state.checkout_cancel_url = checkout_cancel_url
+    application.state.refill_runner = refill_runner
+    application.state.admin_token = admin_token
 
 
 @app.get("/health")
@@ -238,3 +244,49 @@ def change_plan(body: ChangePlanRequest, request: Request) -> dict[str, str]:
         except CheckoutError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"status": "plan_changed", "plan_id": body.plan_id}
+
+
+# ── Admin: warm-pool refill trigger (admin-token auth) ──────────────────────────
+
+
+class RefillRequest(BaseModel):
+    target: int
+
+
+class RefillResponse(BaseModel):
+    added: int
+    target: int
+
+
+def _require_admin(request: Request) -> None:
+    """Gate an admin endpoint on ``Authorization: Bearer <CONTROL_PLANE_ADMIN_TOKEN>``.
+
+    A constant-time compare avoids leaking the token via timing. When no admin token
+    is configured the endpoint is closed (503) rather than open — fail safe.
+    """
+    expected: str = request.app.state.admin_token or ""
+    if not expected:
+        raise HTTPException(status_code=503, detail="Admin API is not configured")
+    header = request.headers.get("Authorization", "")
+    provided = header[7:].strip() if header.startswith("Bearer ") else ""
+    if not (provided and _secrets.compare_digest(provided, expected)):
+        raise HTTPException(status_code=401, detail="Invalid or missing admin token")
+
+
+@app.post("/admin/refill", response_model=RefillResponse)
+def admin_refill(body: RefillRequest, request: Request) -> RefillResponse:
+    """Provision blank warm-pool slots up to ``target`` (synchronous, admin-only).
+
+    This is the trigger that makes provisioning actually run — the pool is otherwise
+    only populated by an explicit call here. Runs one refill pass and returns how many
+    slots it added. Long targets can exceed an HTTP timeout (each slot is a full
+    cloud provision); a background/scheduled runner is the follow-up for scale.
+    """
+    _require_admin(request)
+    if body.target < 0:
+        raise HTTPException(status_code=400, detail="target must be non-negative")
+    runner: Callable[[int], int] | None = request.app.state.refill_runner
+    if runner is None:
+        raise HTTPException(status_code=503, detail="Provisioning is not configured")
+    added = runner(body.target)
+    return RefillResponse(added=added, target=body.target)

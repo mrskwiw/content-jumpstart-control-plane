@@ -143,3 +143,67 @@ def test_refill_records_shard_and_slot_naming(registry: RegistryService) -> None
     assert inst.id.startswith("slot-")
     assert inst.subdomain_fqdn == f"{inst.id}.app.cj.com"
     assert inst.secret_ref is not None  # secret_ref pointer set at record_provisioned
+
+
+# ── DSN secret persistence (so claimed slots are actually usable) ────────────────
+
+
+def test_refill_persists_dsn_into_secret_store(registry: RegistryService) -> None:
+    from controlplane.secrets import InMemorySecretStore
+
+    store = InMemorySecretStore()
+    added = refill_pool(
+        target=1,
+        registry=registry,
+        cfg=_cfg(),
+        db=HappyDb(),  # type: ignore[arg-type]
+        host=HappyHost(),  # type: ignore[arg-type]
+        dns=HappyDns(),  # type: ignore[arg-type]
+        shard_picker=lambda: "org1",
+        secret_store=store,
+    )
+    assert added == 1
+    inst = registry.next_available()
+    assert inst is not None and inst.secret_ref is not None
+    # The DSN HappyDb produced is retrievable under the recorded ref (claim needs it).
+    assert store.get(inst.secret_ref) == f"postgresql://ref-{inst.id}:pw@host/postgres"
+
+
+class _RecordingHost(HappyHost):
+    def __init__(self) -> None:
+        self.deleted: list[str] = []
+
+    def delete_service(self, service_id):  # type: ignore[no-untyped-def]
+        self.deleted.append(service_id)
+
+
+class _FailStore:
+    def put(self, ref, secret):  # type: ignore[no-untyped-def]
+        raise RuntimeError("kms unavailable")
+
+    def get(self, ref):  # type: ignore[no-untyped-def]
+        raise KeyError(ref)
+
+    def delete(self, ref):  # type: ignore[no-untyped-def]
+        ...
+
+
+def test_refill_reaps_slot_when_secret_store_write_fails(registry: RegistryService) -> None:
+    host = _RecordingHost()
+    added = refill_pool(
+        target=1,
+        registry=registry,
+        cfg=_cfg(),
+        db=HappyDb(),  # type: ignore[arg-type]
+        host=host,  # type: ignore[arg-type]
+        dns=HappyDns(),  # type: ignore[arg-type]
+        shard_picker=lambda: "org1",
+        secret_store=_FailStore(),  # type: ignore[arg-type]
+        max_attempts=1,  # don't retry — we're asserting the single-attempt outcome
+    )
+    # A slot whose DSN can't be stored is unusable: not AVAILABLE, marked FAILED,
+    # and its just-provisioned cloud resources were reaped (host.delete_service ran).
+    assert added == 0
+    assert registry.count_slots([InstanceState.AVAILABLE]) == 0
+    assert registry.count_slots([InstanceState.FAILED]) == 1
+    assert host.deleted, "provisioned host service was not reaped after store failure"

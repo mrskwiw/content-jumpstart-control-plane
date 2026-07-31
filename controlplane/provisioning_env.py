@@ -1,0 +1,147 @@
+"""Compose the warm-pool refill worker from deploy env (CP-c wiring).
+
+The one place that turns environment configuration into a ready-to-run refill
+callable: it builds a :class:`~provisioning.config.PlatformConfig`, the three live
+cloud providers (Supabase / Render / Cloudflare), and a Q4 :class:`ShardPicker`,
+then hands them to :func:`~controlplane.refill.refill_pool`.
+
+Everything downstream stays on the injected boundaries, so this is the only
+module that reads provisioning env vars. If the essential cloud credentials are
+absent, :func:`refill_runner_from_env` returns ``None`` — the ``/admin/refill``
+endpoint then 503s (provisioning simply isn't configured on this deploy), exactly
+like the billing/checkout capabilities.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable
+from typing import Any
+
+from controlplane.refill import refill_pool
+from controlplane.registry import RegistryService
+from controlplane.secrets import SecretStore
+from controlplane.sharding import ShardPicker
+from provisioning.cloudflare import CloudflareDnsProvider
+from provisioning.config import PlatformConfig
+from provisioning.interfaces import DatabaseProvider, DnsProvider, HostProvider
+from provisioning.render import RenderHostProvider
+from provisioning.supabase import SupabaseProvider
+
+# Default Supabase per-org project ceiling used for headroom checks (Q4). Override
+# with SUPABASE_ORG_CAPACITY; the real ceiling depends on the org's Supabase plan.
+_DEFAULT_ORG_CAPACITY = 50
+
+
+def _org_shards() -> tuple[str, ...]:
+    raw = os.getenv("SUPABASE_DB_ORG_SHARDS", "")
+    return tuple(s.strip() for s in raw.split(",") if s.strip())
+
+
+def _schema_sql() -> str:
+    """The tenant-instance schema applied to each fresh DB (inline or from a file)."""
+    inline = os.getenv("INSTANCE_SCHEMA_SQL")
+    if inline:
+        return inline
+    path = os.getenv("INSTANCE_SCHEMA_SQL_PATH")
+    if path and os.path.isfile(path):
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+    return ""
+
+
+def platform_config_from_env() -> PlatformConfig | None:
+    """Build a :class:`PlatformConfig` from env, or ``None`` if provisioning creds are absent.
+
+    Requires the minimum set to provision a slot end to end: a Render host key +
+    workspace + repo, a Supabase Management token + at least one org shard, and a
+    Cloudflare DNS token + zone. Any missing ⇒ provisioning is not configured here.
+    """
+    render_key = os.getenv("RENDER_API_KEY")
+    render_workspace = os.getenv("RENDER_WORKSPACE_ID")
+    render_repo = os.getenv("RENDER_REPO")
+    supabase_token = os.getenv("SUPABASE_ACCESS_TOKEN")
+    shards = _org_shards()
+    dns_token = os.getenv("CLOUDFLARE_DNS_API_TOKEN")
+    dns_zone = os.getenv("CLOUDFLARE_ZONE_ID")
+
+    if not (
+        render_key
+        and render_workspace
+        and render_repo
+        and supabase_token
+        and shards
+        and dns_token
+        and dns_zone
+    ):
+        return None
+
+    return PlatformConfig(
+        render_api_key=render_key,
+        render_workspace_id=render_workspace,
+        render_repo=render_repo,
+        render_branch=os.getenv("RENDER_BRANCH", "main"),
+        render_plan=os.getenv("RENDER_PLAN", "starter"),
+        render_region=os.getenv("RENDER_REGION", "oregon"),
+        db_access_token=supabase_token,
+        db_org_shards=shards,
+        db_region=os.getenv("DB_REGION", "us-west-1"),
+        dns_api_token=dns_token,
+        dns_zone_id=dns_zone,
+        subdomain_zone=os.getenv("SUBDOMAIN_ZONE", "app.content-jumpstart.com"),
+        anthropic_api_key=os.getenv("ANTHROPIC_API_KEY", ""),
+        anthropic_model=os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-5-20250929"),
+        stripe_secret_key=os.getenv("STRIPE_SECRET_KEY", ""),
+        stripe_publishable_key=os.getenv("STRIPE_PUBLISHABLE_KEY", ""),
+        stripe_webhook_secret=os.getenv("STRIPE_WEBHOOK_SECRET", ""),
+        schema_sql=_schema_sql(),
+    )
+
+
+def build_providers(cfg: PlatformConfig) -> tuple[DatabaseProvider, HostProvider, DnsProvider]:
+    """Construct the three live cloud providers from a resolved config."""
+    db = SupabaseProvider(cfg.db_access_token, pooler_host=_pooler_host(cfg.db_region))
+    host = RenderHostProvider(cfg.render_api_key, cfg.render_workspace_id)
+    dns = CloudflareDnsProvider(cfg.dns_api_token, cfg.dns_zone_id)
+    return db, host, dns
+
+
+def _pooler_host(db_region: str) -> str:
+    """Supabase transaction-pooler host for a region (the verified ``aws-1-…`` form)."""
+    return f"aws-1-{db_region}.pooler.supabase.com"
+
+
+def refill_runner_from_env(
+    session_factory: Callable[[], Any],
+    secret_store: SecretStore,
+) -> Callable[[int], int] | None:
+    """Return a ``run(target) -> added`` refill callable, or ``None`` if unconfigured.
+
+    The returned callable opens its own session per invocation, builds a shard picker
+    bound to that session's live shard counts, and runs one refill pass — persisting
+    each provisioned DSN into ``secret_store`` so claimed slots are usable.
+    """
+    cfg = platform_config_from_env()
+    if cfg is None:
+        return None
+    db, host, dns = build_providers(cfg)
+    capacity = int(os.getenv("SUPABASE_ORG_CAPACITY", str(_DEFAULT_ORG_CAPACITY)))
+
+    def run(target: int) -> int:
+        with session_factory() as session:
+            registry = RegistryService(session)
+            picker = ShardPicker(
+                cfg.db_org_shards, capacity=capacity, count_for=registry.count_slots_for_shard
+            )
+            return refill_pool(
+                target=target,
+                registry=registry,
+                cfg=cfg,
+                db=db,
+                host=host,
+                dns=dns,
+                shard_picker=picker.pick,
+                secret_store=secret_store,
+            )
+
+    return run

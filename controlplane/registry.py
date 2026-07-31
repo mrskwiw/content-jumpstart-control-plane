@@ -97,6 +97,23 @@ class RegistryService:
         stmt = select(func.count()).select_from(Instance).where(Instance.state.in_(values))
         return int(self.session.scalar(stmt) or 0)
 
+    def count_slots_for_shard(self, shard: str) -> int:
+        """Count live (non-deprovisioned) instances on a DB org shard (Q4 headroom).
+
+        Feeds the refill worker's :class:`~controlplane.sharding.ShardPicker` so it
+        skips a Supabase org that has hit its project-count ceiling. Deprovisioned
+        slots have released their DB project, so they don't count against capacity.
+        """
+        stmt = (
+            select(func.count())
+            .select_from(Instance)
+            .where(
+                Instance.db_org_shard == shard,
+                Instance.state != InstanceState.DEPROVISIONED.value,
+            )
+        )
+        return int(self.session.scalar(stmt) or 0)
+
     # ── slot lifecycle ───────────────────────────────────────────────────────
     def create_pool_instance(
         self,

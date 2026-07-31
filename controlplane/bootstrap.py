@@ -23,6 +23,7 @@ from controlplane.db import create_all
 from controlplane.main import configure
 from controlplane.models import Instance
 from controlplane.plans import seed_plans
+from controlplane.provisioning_env import refill_runner_from_env
 from controlplane.secrets import (
     EncryptedDbSecretStore,
     SecretStoreError,
@@ -79,6 +80,11 @@ def bootstrap(app: FastAPI, *, database_url: str) -> None:
         webhook_gw = webhook_gateway_from_env()
         checkout_gw = checkout_gateway_from_env()
 
+    # The refill runner provisions the warm pool; it needs the live cloud creds and
+    # persists each slot's DSN into the same encrypted store claim reads from. None
+    # (creds absent) ⇒ /admin/refill 503s. The admin token gates that endpoint.
+    refill_runner = refill_runner_from_env(session_factory, store)
+
     configure(
         app,
         session_factory=session_factory,
@@ -88,6 +94,8 @@ def bootstrap(app: FastAPI, *, database_url: str) -> None:
         checkout_gateway=checkout_gw,
         checkout_success_url=os.getenv("STRIPE_CHECKOUT_SUCCESS_URL", ""),
         checkout_cancel_url=os.getenv("STRIPE_CHECKOUT_CANCEL_URL", ""),
+        refill_runner=refill_runner,
+        admin_token=os.getenv("CONTROL_PLANE_ADMIN_TOKEN", ""),
     )
 
 
