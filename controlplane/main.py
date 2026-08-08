@@ -118,11 +118,19 @@ def claim_endpoint(body: ClaimRequest, request: Request) -> ClaimResponse:
         except UnknownPlanError as exc:
             raise HTTPException(status_code=400, detail=f"Unknown plan: {exc}") from exc
         except NoAvailableSlotError as exc:
-            # Pool exhausted by a burst — never fail the signup; the refill worker
-            # provisions on demand and the customer is emailed when ready.
+            # No claimable slot. The warm pool is deliberately empty (slots bill from the
+            # moment they exist, so none are pre-provisioned before a paying customer) and
+            # NOTHING auto-provisions on this path: /admin/refill is the only thing that
+            # creates slots. The previous copy here promised "we'll email you shortly",
+            # which no code delivered — a paid signup would have been told to wait for a
+            # message that was never sent. Say what is actually true instead.
             raise HTTPException(
                 status_code=503,
-                detail="Your workspace is being prepared — we'll email you shortly.",
+                detail=(
+                    "Your dedicated instance isn't ready yet — provisioning is started "
+                    "manually while we're in early access. Contact support and we'll set "
+                    "it up, usually within one business day."
+                ),
             ) from exc
 
     return ClaimResponse(
