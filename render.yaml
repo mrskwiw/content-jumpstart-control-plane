@@ -6,25 +6,22 @@
 # ENVIRONMENT is NOT "production" (billing_stub_enabled() hard-refuses stub in prod)
 # and this instance has no real orgs/instances to grant to. Tear it down after testing;
 # NEVER set BILLING_STUB on a real production deploy.
-databases:
-  - name: control-plane-db
-    databaseName: controlplane
-    user: controlplane
-    plan: free
+# NO `databases:` block by design. Databases live at Neon or Supabase, never on the app
+# host — see ~/.claude/docs/sops/platform-providers.md. This control plane's DB is a Neon
+# project (idle-safe: scales to zero, wakes in ~500ms, no 7-day pause like free Supabase).
+# DATABASE_URL is set on the service, not provisioned here.
 
 services:
   - type: web
     name: content-jumpstart-control-plane
-    runtime: python
-    plan: free
-    buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn controlplane.main:app --host 0.0.0.0 --port $PORT
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free           # ⚠ spins down after 15 min idle (~30s cold start).
+                         # Upgrade to starter when this manages real instances — TODO INFRA-UPGRADE.
     healthCheckPath: /health
     envVars:
-      - key: DATABASE_URL
-        fromDatabase:
-          name: control-plane-db
-          property: connectionString
+      - key: DATABASE_URL   # Neon — set in the dashboard/API, never committed
+        sync: false
       - key: CONTROL_PLANE_SECRET_KEY   # a Fernet key — set in the dashboard/API
         sync: false
       - key: ENVIRONMENT                # NOT "production" -> stub is permitted here
