@@ -14,6 +14,7 @@ from provisioning.errors import (
     ProvisioningTimeout,
 )
 from provisioning.interfaces import DatabaseProvider, DnsProvider, HostProvider
+from provisioning.neon import NeonProvider
 from provisioning.orchestrator import (
     deprovision_instance,
     provision_blank_instance,
@@ -51,6 +52,7 @@ __all__ = [
     "DnsProvider",
     "HostProvider",
     # provider implementations
+    "NeonProvider",
     "SupabaseProvider",
     "RenderHostProvider",
     "CloudflareDnsProvider",

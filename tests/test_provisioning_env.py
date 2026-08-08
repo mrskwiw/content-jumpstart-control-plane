@@ -19,8 +19,8 @@ _REQUIRED_ENV = {
     "RENDER_API_KEY": "rk",
     "RENDER_WORKSPACE_ID": "tea-1",
     "RENDER_REPO": "https://github.com/acme/app",
-    "SUPABASE_ACCESS_TOKEN": "sbp_tok",
-    "SUPABASE_DB_ORG_SHARDS": "org1, org2",
+    "NEON_API_KEY": "neon_tok",
+    "NEON_DB_ORG_SHARDS": "org1, org2",
     "CLOUDFLARE_DNS_API_TOKEN": "cf",
     "CLOUDFLARE_ZONE_ID": "zone1",
 }
@@ -61,11 +61,11 @@ def test_config_none_when_one_required_missing(monkeypatch: pytest.MonkeyPatch) 
 def test_config_populated_and_parses_shards(monkeypatch: pytest.MonkeyPatch) -> None:
     _set_required(monkeypatch)
     monkeypatch.setenv("SUBDOMAIN_ZONE", "app.cj.com")
-    monkeypatch.setenv("DB_REGION", "us-west-1")
+    monkeypatch.setenv("DB_REGION", "aws-us-west-2")
     cfg = platform_config_from_env()
     assert cfg is not None
     assert cfg.render_api_key == "rk"
-    assert cfg.db_access_token == "sbp_tok"
+    assert cfg.db_access_token == "neon_tok"
     assert cfg.db_org_shards == ("org1", "org2")  # comma-split + trimmed
     assert cfg.subdomain_zone == "app.cj.com"
 
@@ -164,3 +164,17 @@ def test_count_slots_for_shard(factory) -> None:
         assert reg.count_slots_for_shard("orgA") == 2
         assert reg.count_slots_for_shard("orgB") == 1
         assert reg.count_slots_for_shard("orgC") == 0
+
+
+def test_legacy_supabase_shard_env_still_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An instance mid-migration keeps working on the old var name.
+
+    The database provider moved Supabase→Neon; the shard list is the one setting whose
+    old name may still be set in a deployed environment, so it is read as a fallback.
+    """
+    _set_required(monkeypatch)
+    monkeypatch.delenv("NEON_DB_ORG_SHARDS", raising=False)
+    monkeypatch.setenv("SUPABASE_DB_ORG_SHARDS", "legacy-org")
+    cfg = platform_config_from_env()
+    assert cfg is not None
+    assert cfg.db_org_shards == ("legacy-org",)

@@ -2,7 +2,7 @@
 
 The one place that turns environment configuration into a ready-to-run refill
 callable: it builds a :class:`~provisioning.config.PlatformConfig`, the three live
-cloud providers (Supabase / Render / Cloudflare), and a Q4 :class:`ShardPicker`,
+cloud providers (Neon / Render / Cloudflare), and a :class:`ShardPicker`,
 then hands them to :func:`~controlplane.refill.refill_pool`.
 
 Everything downstream stays on the injected boundaries, so this is the only
@@ -25,16 +25,26 @@ from controlplane.sharding import ShardPicker
 from provisioning.cloudflare import CloudflareDnsProvider
 from provisioning.config import PlatformConfig
 from provisioning.interfaces import DatabaseProvider, DnsProvider, HostProvider
+from provisioning.neon import NeonProvider
 from provisioning.render import RenderHostProvider
-from provisioning.supabase import SupabaseProvider
 
-# Default Supabase per-org project ceiling used for headroom checks (Q4). Override
-# with SUPABASE_ORG_CAPACITY; the real ceiling depends on the org's Supabase plan.
+# Default per-org project ceiling used for headroom checks. Override with
+# DB_ORG_CAPACITY (SUPABASE_ORG_CAPACITY still honoured); the real ceiling depends
+# on the provider org's plan.
 _DEFAULT_ORG_CAPACITY = 50
+
+# Neon region for new tenant databases. NOT interchangeable with Supabase region
+# codes: Neon wants "aws-us-west-2", Supabase wanted "us-west-1".
+_DEFAULT_DB_REGION = "aws-us-west-2"
 
 
 def _org_shards() -> tuple[str, ...]:
-    raw = os.getenv("SUPABASE_DB_ORG_SHARDS", "")
+    """Provider org ids to spread tenant databases across.
+
+    Reads NEON_DB_ORG_SHARDS, falling back to the historical
+    SUPABASE_DB_ORG_SHARDS so an instance mid-migration keeps working.
+    """
+    raw = os.getenv("NEON_DB_ORG_SHARDS") or os.getenv("SUPABASE_DB_ORG_SHARDS") or ""
     return tuple(s.strip() for s in raw.split(",") if s.strip())
 
 
@@ -54,13 +64,14 @@ def platform_config_from_env() -> PlatformConfig | None:
     """Build a :class:`PlatformConfig` from env, or ``None`` if provisioning creds are absent.
 
     Requires the minimum set to provision a slot end to end: a Render host key +
-    workspace + repo, a Supabase Management token + at least one org shard, and a
+    workspace + repo, a Neon API key + at least one org shard, and a
     Cloudflare DNS token + zone. Any missing ⇒ provisioning is not configured here.
     """
     render_key = os.getenv("RENDER_API_KEY")
     render_workspace = os.getenv("RENDER_WORKSPACE_ID")
     render_repo = os.getenv("RENDER_REPO")
-    supabase_token = os.getenv("SUPABASE_ACCESS_TOKEN")
+    # Tenant databases are Neon now (see provisioning/neon.py for why).
+    db_token = os.getenv("NEON_API_KEY")
     shards = _org_shards()
     dns_token = os.getenv("CLOUDFLARE_DNS_API_TOKEN")
     dns_zone = os.getenv("CLOUDFLARE_ZONE_ID")
@@ -69,7 +80,7 @@ def platform_config_from_env() -> PlatformConfig | None:
         render_key
         and render_workspace
         and render_repo
-        and supabase_token
+        and db_token
         and shards
         and dns_token
         and dns_zone
@@ -83,9 +94,9 @@ def platform_config_from_env() -> PlatformConfig | None:
         render_branch=os.getenv("RENDER_BRANCH", "main"),
         render_plan=os.getenv("RENDER_PLAN", "starter"),
         render_region=os.getenv("RENDER_REGION", "oregon"),
-        db_access_token=supabase_token,
+        db_access_token=db_token,
         db_org_shards=shards,
-        db_region=os.getenv("DB_REGION", "us-west-1"),
+        db_region=os.getenv("DB_REGION", _DEFAULT_DB_REGION),
         dns_api_token=dns_token,
         dns_zone_id=dns_zone,
         subdomain_zone=os.getenv("SUBDOMAIN_ZONE", "app.content-jumpstart.com"),
@@ -100,15 +111,10 @@ def platform_config_from_env() -> PlatformConfig | None:
 
 def build_providers(cfg: PlatformConfig) -> tuple[DatabaseProvider, HostProvider, DnsProvider]:
     """Construct the three live cloud providers from a resolved config."""
-    db = SupabaseProvider(cfg.db_access_token, pooler_host=_pooler_host(cfg.db_region))
+    db = NeonProvider(cfg.db_access_token)
     host = RenderHostProvider(cfg.render_api_key, cfg.render_workspace_id)
     dns = CloudflareDnsProvider(cfg.dns_api_token, cfg.dns_zone_id)
     return db, host, dns
-
-
-def _pooler_host(db_region: str) -> str:
-    """Supabase transaction-pooler host for a region (the verified ``aws-1-…`` form)."""
-    return f"aws-1-{db_region}.pooler.supabase.com"
 
 
 def refill_runner_from_env(
@@ -125,7 +131,12 @@ def refill_runner_from_env(
     if cfg is None:
         return None
     db, host, dns = build_providers(cfg)
-    capacity = int(os.getenv("SUPABASE_ORG_CAPACITY", str(_DEFAULT_ORG_CAPACITY)))
+    raw_capacity = (
+        os.getenv("DB_ORG_CAPACITY")
+        or os.getenv("SUPABASE_ORG_CAPACITY")
+        or str(_DEFAULT_ORG_CAPACITY)
+    )
+    capacity = int(raw_capacity)
 
     def run(target: int) -> int:
         with session_factory() as session:
