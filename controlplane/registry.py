@@ -141,6 +141,10 @@ class RegistryService:
     ) -> Instance:
         """Persist a completed provision's cloud identifiers, then mark AVAILABLE."""
         inst = self.get_instance(instance_id)
+        # The provisioning result is authoritative about which backend actually served
+        # the slot, so a row created under a stale assumption self-corrects here.
+        if record.db_provider:
+            inst.db_provider = record.db_provider
         inst.db_project_ref = record.db_ref
         inst.db_region = record.db_region
         inst.db_org_shard = record.db_shard

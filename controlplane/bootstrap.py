@@ -12,6 +12,8 @@ the app themselves and this no-ops.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import FastAPI
@@ -46,12 +48,26 @@ def _normalize_db_url(url: str) -> str:
     return url
 
 
-def bootstrap(app: FastAPI, *, database_url: str) -> None:
-    """Compose the app: DB session factory, secret-store-backed writer_for, gateways.
+@dataclass(frozen=True)
+class Composition:
+    """The env-built pieces every entrypoint needs (the app, and operator scripts).
 
-    Idempotent per app (safe to call once at startup). Requires the Fernet master key
-    (``CONTROL_PLANE_SECRET_KEY``) via the secret store; the Stripe capabilities degrade
-    to 503 if their keys are unset (see :func:`configure`).
+    Extracted so a CLI can drive real provisioning/claiming through exactly the same
+    wiring the served app uses — a script that rebuilt this by hand would be a second
+    composition root, free to drift from the one that actually runs in production.
+    """
+
+    session_factory: Any
+    store: Any
+    writer_for: Callable[[Instance], Any]
+    refill_runner: Callable[[int], int] | None
+
+
+def compose(database_url: str) -> Composition:
+    """Build the session factory, secret store, writer resolver, and refill runner.
+
+    Requires the Fernet master key (``CONTROL_PLANE_SECRET_KEY``) via the secret store.
+    ``refill_runner`` is None when the cloud provisioning credentials are absent.
     """
     engine = create_engine(_normalize_db_url(database_url), future=True)
     create_all(engine)  # tables (Alembic owns migrations in prod; this is a safety net)
@@ -70,6 +86,26 @@ def bootstrap(app: FastAPI, *, database_url: str) -> None:
             raise SecretStoreError(f"instance {instance.id} has no secret_ref")
         return instance_writer_for(store, ref)
 
+    # The refill runner provisions the warm pool; it needs the live cloud creds and
+    # persists each slot's DSN into the same encrypted store claim reads from.
+    return Composition(
+        session_factory=session_factory,
+        store=store,
+        writer_for=writer_for,
+        refill_runner=refill_runner_from_env(session_factory, store),
+    )
+
+
+def bootstrap(app: FastAPI, *, database_url: str) -> None:
+    """Compose the app: DB session factory, secret-store-backed writer_for, gateways.
+
+    Idempotent per app (safe to call once at startup). The Stripe capabilities degrade
+    to 503 if their keys are unset (see :func:`configure`).
+    """
+    composed = compose(database_url)
+    session_factory = composed.session_factory
+    writer_for = composed.writer_for
+
     # BILLING_STUB swaps in no-Stripe gateways so the billing flow can be exercised
     # live without a Stripe account (webhook body IS the event; checkout returns stub
     # URLs). Otherwise the real SDK gateways are built from the Stripe env keys.
@@ -80,10 +116,8 @@ def bootstrap(app: FastAPI, *, database_url: str) -> None:
         webhook_gw = webhook_gateway_from_env()
         checkout_gw = checkout_gateway_from_env()
 
-    # The refill runner provisions the warm pool; it needs the live cloud creds and
-    # persists each slot's DSN into the same encrypted store claim reads from. None
-    # (creds absent) ⇒ /admin/refill 503s. The admin token gates that endpoint.
-    refill_runner = refill_runner_from_env(session_factory, store)
+    # None (creds absent) ⇒ /admin/refill 503s. The admin token gates that endpoint.
+    refill_runner = composed.refill_runner
 
     configure(
         app,

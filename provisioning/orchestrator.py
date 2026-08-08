@@ -31,7 +31,13 @@ _SECRET_KEY_BYTES = 32
 _DB_PASSWORD_BYTES = 24
 
 
-def _provider_slug(db: DatabaseProvider) -> str:
+def provider_slug(db: DatabaseProvider) -> str:
+    """Short name for the database backend actually in use, e.g. ``neon``/``supabase``.
+
+    Public because the registry must record the SAME slug it provisions with — a row
+    that says "supabase" for a Neon-backed slot misdirects the reaper and makes a
+    mixed fleet unreadable during a provider migration.
+    """
     return type(db).__name__.removesuffix("Provider").lower() or "unknown"
 
 
@@ -89,7 +95,7 @@ def provision_blank_instance(
     dns: DnsProvider,
 ) -> InstanceRecord:
     """Provision one blank, claimable warm-pool slot (or raise with a partial)."""
-    rec = InstanceRecord(slot_id=slot.slot_id, db_provider=_provider_slug(db))
+    rec = InstanceRecord(slot_id=slot.slot_id, db_provider=provider_slug(db))
     db_password = secrets.token_urlsafe(_DB_PASSWORD_BYTES)
     step = ProvisioningStep.CREATE_DB
     try:

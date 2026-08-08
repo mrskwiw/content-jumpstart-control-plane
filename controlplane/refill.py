@@ -23,7 +23,7 @@ from controlplane.secrets import SecretStore
 from provisioning.config import PlatformConfig, SlotSpec
 from provisioning.errors import ProvisioningError
 from provisioning.interfaces import DatabaseProvider, DnsProvider, HostProvider
-from provisioning.orchestrator import deprovision_instance, provision_or_reap
+from provisioning.orchestrator import deprovision_instance, provider_slug, provision_or_reap
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +71,11 @@ def refill_pool(
         subdomain = f"{slot_id}.{cfg.subdomain_zone}"
 
         inst = registry.create_pool_instance(
-            db_provider="supabase",
+            # Derived from the injected provider, never hardcoded: this used to say
+            # "supabase" literally, which silently mislabelled every slot after the
+            # Neon swap (the row is written BEFORE provisioning, so it can't come
+            # from the result record yet).
+            db_provider=provider_slug(db),
             db_org_shard=shard,
             subdomain_fqdn=subdomain,
             slot_id=slot_id,
