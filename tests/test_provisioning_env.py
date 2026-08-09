@@ -23,6 +23,10 @@ _REQUIRED_ENV = {
     "NEON_DB_ORG_SHARDS": "org1, org2",
     "CLOUDFLARE_DNS_API_TOKEN": "cf",
     "CLOUDFLARE_ZONE_ID": "zone1",
+    # Email is required: without a transport the provisioned instance refuses to
+    # boot (Decision #236), so a config lacking it must not look "configured".
+    "RESEND_API_KEY": "re_x",
+    "EMAIL_FROM": "noreply@example.com",
 }
 
 
@@ -178,3 +182,46 @@ def test_legacy_supabase_shard_env_still_read(monkeypatch: pytest.MonkeyPatch) -
     cfg = platform_config_from_env()
     assert cfg is not None
     assert cfg.db_org_shards == ("legacy-org",)
+
+
+# ── email + schema wiring (provisioned instances must actually boot) ────────────
+
+
+@pytest.mark.parametrize("missing", ["RESEND_API_KEY", "EMAIL_FROM"])
+def test_config_none_without_email_transport(monkeypatch: pytest.MonkeyPatch, missing: str) -> None:
+    # A provisioned instance runs DEBUG_MODE=false with verification enforced, so
+    # no transport => it can never start. Report "not configured" instead of
+    # billing for a dead service.
+    _set_required(monkeypatch)
+    monkeypatch.delenv(missing, raising=False)
+    assert platform_config_from_env() is None
+
+
+def test_email_values_reach_the_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_required(monkeypatch)
+    monkeypatch.setenv("EMAIL_REPLY_TO", "hello@cj.com")
+    monkeypatch.setenv("EMAIL_FROM_NAME", "CJ")
+    cfg = platform_config_from_env()
+    assert cfg is not None
+    assert (cfg.resend_api_key, cfg.email_from) == ("re_x", "noreply@example.com")
+    assert (cfg.email_reply_to, cfg.email_from_name) == ("hello@cj.com", "CJ")
+
+
+def test_schema_falls_back_to_the_bundled_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The real schema lives in the instance-app repo, which this build cannot reach;
+    # the vendored copy is what makes provisioning work with no extra config.
+    _set_required(monkeypatch)
+    monkeypatch.delenv("INSTANCE_SCHEMA_SQL", raising=False)
+    monkeypatch.delenv("INSTANCE_SCHEMA_SQL_PATH", raising=False)
+    cfg = platform_config_from_env()
+    assert cfg is not None
+    assert "CREATE TABLE" in cfg.schema_sql.upper()
+    assert "must_change_password" in cfg.schema_sql  # the column behind Bug #239
+
+
+def test_inline_schema_wins_over_the_bundled_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_required(monkeypatch)
+    monkeypatch.setenv("INSTANCE_SCHEMA_SQL", "CREATE TABLE only_this (id int);")
+    cfg = platform_config_from_env()
+    assert cfg is not None
+    assert cfg.schema_sql == "CREATE TABLE only_this (id int);"

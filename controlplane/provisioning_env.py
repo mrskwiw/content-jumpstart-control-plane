@@ -48,15 +48,31 @@ def _org_shards() -> tuple[str, ...]:
     return tuple(s.strip() for s in raw.split(",") if s.strip())
 
 
+# Schema vendored into the image (see provisioning/instance_schema.sql and
+# scripts/sync_instance_schema.sh). Resolved relative to this package so it works
+# in the container and from a checkout alike.
+_BUNDLED_SCHEMA = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "provisioning",
+    "instance_schema.sql",
+)
+
+
 def _schema_sql() -> str:
-    """The tenant-instance schema applied to each fresh DB (inline or from a file)."""
+    """The tenant-instance schema applied to each fresh DB.
+
+    Resolution order: inline env → explicit file path → the schema vendored into
+    the image. The bundled fallback is what makes provisioning work out of the box:
+    the real source lives in the *instance app* repo, which this build can't reach,
+    and an empty schema produces a tenant DB with no tables.
+    """
     inline = os.getenv("INSTANCE_SCHEMA_SQL")
     if inline:
         return inline
-    path = os.getenv("INSTANCE_SCHEMA_SQL_PATH")
-    if path and os.path.isfile(path):
-        with open(path, encoding="utf-8") as fh:
-            return fh.read()
+    for path in (os.getenv("INSTANCE_SCHEMA_SQL_PATH"), _BUNDLED_SCHEMA):
+        if path and os.path.isfile(path):
+            with open(path, encoding="utf-8") as fh:
+                return fh.read()
     return ""
 
 
@@ -75,6 +91,13 @@ def platform_config_from_env() -> PlatformConfig | None:
     shards = _org_shards()
     dns_token = os.getenv("CLOUDFLARE_DNS_API_TOKEN")
     dns_zone = os.getenv("CLOUDFLARE_ZONE_ID")
+    # Email is REQUIRED, not optional: a provisioned instance runs DEBUG_MODE=false
+    # with REQUIRE_EMAIL_VERIFICATION defaulting True, so its startup check refuses
+    # to boot without a transport (Decision #236). Provisioning without these would
+    # reliably create a service that can never start — better to report "not
+    # configured" up front than to bill for a dead instance.
+    resend_key = os.getenv("RESEND_API_KEY")
+    email_from = os.getenv("EMAIL_FROM")
 
     if not (
         render_key
@@ -84,6 +107,8 @@ def platform_config_from_env() -> PlatformConfig | None:
         and shards
         and dns_token
         and dns_zone
+        and resend_key
+        and email_from
     ):
         return None
 
@@ -105,6 +130,10 @@ def platform_config_from_env() -> PlatformConfig | None:
         stripe_secret_key=os.getenv("STRIPE_SECRET_KEY", ""),
         stripe_publishable_key=os.getenv("STRIPE_PUBLISHABLE_KEY", ""),
         stripe_webhook_secret=os.getenv("STRIPE_WEBHOOK_SECRET", ""),
+        resend_api_key=resend_key,
+        email_from=email_from,
+        email_from_name=os.getenv("EMAIL_FROM_NAME", "Content Jumpstart"),
+        email_reply_to=os.getenv("EMAIL_REPLY_TO", ""),
         schema_sql=_schema_sql(),
     )
 

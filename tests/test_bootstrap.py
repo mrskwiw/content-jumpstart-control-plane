@@ -113,6 +113,10 @@ def test_bootstrap_wires_refill_and_admin_token(monkeypatch):
         "NEON_DB_ORG_SHARDS": "org1",
         "CLOUDFLARE_DNS_API_TOKEN": "cf",
         "CLOUDFLARE_ZONE_ID": "z",
+        # Required too: a provisioned instance without an email transport refuses
+        # to boot, so provisioning is not "configured" without one.
+        "RESEND_API_KEY": "re_x",
+        "EMAIL_FROM": "noreply@example.com",
         "CONTROL_PLANE_ADMIN_TOKEN": "admin-tok",
     }.items():
         monkeypatch.setenv(k, v)

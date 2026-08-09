@@ -65,6 +65,16 @@ class PlatformConfig:
     stripe_publishable_key: str = ""
     stripe_webhook_secret: str = ""
 
+    # ── Outbound email for the instance ──────────────────────────────────────
+    # NOT optional in practice: a provisioned instance runs with DEBUG_MODE=false
+    # and REQUIRE_EMAIL_VERIFICATION defaults to True, so its startup check
+    # (Decision #236) REFUSES TO BOOT without a transport. Provisioning without
+    # these produces a service that can never start.
+    resend_api_key: str = ""
+    email_from: str = ""
+    email_from_name: str = "Content Jumpstart"
+    email_reply_to: str = ""
+
     # Contents of ``scripts/schema.sql`` applied to a fresh DB.
     schema_sql: str = ""
 

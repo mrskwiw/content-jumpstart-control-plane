@@ -8,6 +8,7 @@ partial-state-on-failure, and best-effort reaping are all asserted without HTTP.
 from __future__ import annotations
 
 import pytest
+from cryptography.fernet import Fernet
 
 from provisioning import (
     CertStatus,
@@ -243,3 +244,69 @@ def test_deprovision_is_best_effort_and_reports() -> None:
     assert dns.deleted == ["dns_1"]
     assert db.deleted == ["ref123"]
     assert "incomplete" in str(ei.value)
+
+
+# ── env baked into a provisioned instance (it must be able to BOOT) ─────────────
+
+
+def _provisioned_env() -> dict:
+    """The env a real provision would write onto the new Render service."""
+    host = RenderHostProvider()
+    cfg = PlatformConfig(
+        render_api_key="k",
+        render_workspace_id="w",
+        render_repo="https://github.com/acme/app",
+        anthropic_api_key="sk-ant",
+        schema_sql="CREATE TABLE t();",
+        db_region="us-west-1",
+        resend_api_key="re_x",
+        email_from="noreply@example.com",
+        email_reply_to="hello@cj.com",
+    )
+    provision_blank_instance(cfg, _slot(), SupabaseProvider(), host, CloudflareDnsProvider())  # type: ignore[arg-type]
+    return dict(host.created_spec.env_vars)  # type: ignore[attr-defined]
+
+
+def test_instance_gets_a_stable_settings_encryption_key() -> None:
+    # settings_service REFUSES TO BOOT without this when DEBUG_MODE=false (which the
+    # pool env sets), and an ephemeral key would orphan every stored API key and
+    # OAuth token on each restart.
+    env = _provisioned_env()
+    key = env.get("SETTINGS_ENCRYPTION_KEY")
+    assert key, "provisioned instance would refuse to start"
+    Fernet(key.encode())  # must be a valid Fernet key, not just any string
+
+
+def test_settings_key_is_unique_per_slot() -> None:
+    assert (
+        _provisioned_env()["SETTINGS_ENCRYPTION_KEY"]
+        != _provisioned_env()["SETTINGS_ENCRYPTION_KEY"]
+    )
+
+
+def test_instance_gets_an_email_transport() -> None:
+    # Without one, the verification gate refuses to boot (Decision #236).
+    env = _provisioned_env()
+    assert env["RESEND_API_KEY"] == "re_x"
+    assert env["EMAIL_FROM"] == "noreply@example.com"
+    assert env["EMAIL_REPLY_TO"] == "hello@cj.com"
+    assert env["EMAIL_FROM_NAME"] == "Content Jumpstart"
+    assert env["DEBUG_MODE"] == "false"  # the reason the above are mandatory
+
+
+def test_empty_schema_fails_with_a_useful_message() -> None:
+    # Otherwise this surfaces as psycopg2's "can't execute an empty query", or worse
+    # yields a tenant DB with no tables (the Bug #239 failure mode).
+    cfg = PlatformConfig(
+        render_api_key="k",
+        render_workspace_id="w",
+        render_repo="https://github.com/acme/app",
+        schema_sql="   ",
+        resend_api_key="re_x",
+        email_from="noreply@example.com",
+    )
+    db, host, dns = SupabaseProvider(), RenderHostProvider(), CloudflareDnsProvider()
+    with pytest.raises(ProvisioningError) as exc:
+        provision_blank_instance(cfg, _slot(), db, host, dns)  # type: ignore[arg-type]
+    assert exc.value.step is ProvisioningStep.APPLY_SCHEMA
+    assert "schema" in str(exc.value).lower()

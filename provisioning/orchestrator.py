@@ -17,6 +17,8 @@ from __future__ import annotations
 import logging
 import secrets
 
+from cryptography.fernet import Fernet
+
 from provisioning.config import PlatformConfig, ServiceSpec, SlotSpec
 from provisioning.errors import ProvisioningError, ProvisioningStep
 from provisioning.interfaces import DatabaseProvider, DnsProvider, HostProvider
@@ -57,7 +59,18 @@ def _pool_env(cfg: PlatformConfig, slot: SlotSpec, database_url: str) -> dict[st
     env: dict[str, str] = {
         "DATABASE_URL": database_url,
         "SECRET_KEY": secrets.token_urlsafe(_SECRET_KEY_BYTES),
+        # Per-slot and STABLE for the instance's life. settings_service refuses to
+        # boot without it when DEBUG_MODE is false, and an ephemeral key would
+        # orphan every stored API key and OAuth token on each restart — the tenant
+        # would silently lose their platform connections on every deploy.
+        "SETTINGS_ENCRYPTION_KEY": Fernet.generate_key().decode(),
         "CORS_ORIGINS": f"https://{slot.subdomain_fqdn}",
+        # Without a transport the instance's verification gate refuses to boot
+        # (Decision #236). See PlatformConfig — these are effectively required.
+        "RESEND_API_KEY": cfg.resend_api_key,
+        "EMAIL_FROM": cfg.email_from,
+        "EMAIL_FROM_NAME": cfg.email_from_name,
+        "EMAIL_REPLY_TO": cfg.email_reply_to,
         "ANTHROPIC_API_KEY": cfg.anthropic_api_key,
         "ANTHROPIC_MODEL": cfg.anthropic_model,
         # NOTE: under B1 the instance stops handling Stripe (S-01.4/B-01.5); kept
@@ -109,6 +122,17 @@ def provision_blank_instance(
         db.wait_ready(project.ref, _DB_READY_TIMEOUT)
 
         step = ProvisioningStep.APPLY_SCHEMA
+        if not cfg.schema_sql.strip():
+            # An empty schema would otherwise surface as psycopg2's "can't execute
+            # an empty query", which says nothing about the actual cause. Worse, a
+            # tenant DB with no tables produces an instance that crashes on its
+            # first query — the same failure mode as Bug #239.
+            raise ProvisioningError(
+                ProvisioningStep.APPLY_SCHEMA,
+                "no instance schema configured: set INSTANCE_SCHEMA_SQL or "
+                "INSTANCE_SCHEMA_SQL_PATH, or ship provisioning/instance_schema.sql "
+                "in the image",
+            )
         db.apply_schema(project.ref, cfg.schema_sql)
 
         step = ProvisioningStep.CONNECTION_STRING
