@@ -255,6 +255,24 @@ class RegistryService:
         self.session.commit()
         return org
 
+    def record_allowance_granted(
+        self, organization_id: str, plan_id: str, when: datetime
+    ) -> Organization:
+        """Remember which plan an allowance was last granted for, and when.
+
+        Distinct from ``plan_id``, which the subscription webhook has already moved
+        to the NEW tier by the time the invoice is handled. This is the only record
+        of what the customer previously received, and it is what the re-subscribe
+        rule compares against.
+        """
+        org = self.session.get(Organization, organization_id)
+        if org is None:
+            raise RegistryError(f"unknown organization: {organization_id}")
+        org.last_allowance_plan_id = plan_id
+        org.last_allowance_at = when
+        self.session.commit()
+        return org
+
     # ── control-plane access token (per-instance bearer) ───────────────────────
     def issue_control_plane_token(self, organization_id: str) -> str:
         """Generate a per-instance bearer token, store its SHA-256, return the RAW token.

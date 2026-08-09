@@ -25,7 +25,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from controlplane.instance_writer import InstanceWriter
-from controlplane.models import Instance, OrgStatus, Plan
+from controlplane.models import Instance, Organization, OrgStatus, Plan
 from controlplane.registry import RegistryService
 
 _ALLOWANCE_ROLLOVER_DAYS = 30  # plan credits roll 30 days then expire (D-BILL-4)
@@ -138,6 +138,30 @@ class BillingService:
         if plan is None:
             return {"status": "unknown_plan", "org": org.id, "plan_id": org.plan_id}
 
+        if not self._allowance_is_due(org, plan, invoice):
+            # Re-subscribing at the same or a lower tier must not mint another
+            # allowance. Subscription credits are half the price of top-ups
+            # ($0.50 vs $1), so without this a customer who ran dry mid-month could
+            # cancel, re-subscribe, and keep buying at the subscription rate
+            # indefinitely — making the top-up price meaningless. Upgrades DO grant:
+            # paying for more capacity should deliver it immediately.
+            self._registry.record_event(
+                "billing.allowance_skipped",
+                organization_id=org.id,
+                detail={
+                    "reason": "resubscribe_same_or_lower_tier",
+                    "plan_id": plan.id,
+                    "previous_plan_id": org.last_allowance_plan_id,
+                },
+            )
+            return {
+                "status": "no_grant",
+                "reason": "resubscribe_same_or_lower_tier",
+                "org": org.id,
+                "plan": plan.id,
+                "previous_plan": org.last_allowance_plan_id,
+            }
+
         expires_at = self._now() + timedelta(days=_ALLOWANCE_ROLLOVER_DAYS)
         instances = self._registry.list_organization_instances(org.id)
         granted = [
@@ -152,12 +176,42 @@ class BillingService:
             organization_id=org.id,
             detail={"amount": plan.monthly_credit_allowance, "instances": len(granted)},
         )
+        # Record what was granted so the next create/update can be compared against
+        # it. plan_id alone can't serve: it is already the NEW tier by now.
+        self._registry.record_allowance_granted(org.id, plan.id, self._now())
         return {
             "status": "granted",
             "org": org.id,
             "amount": plan.monthly_credit_allowance,
             "grants": granted,
         }
+
+    def _allowance_is_due(self, org: Organization, plan: Plan, invoice: dict[str, Any]) -> bool:
+        """Whether this paid invoice should mint a fresh monthly allowance.
+
+        Keyed on Stripe's ``billing_reason`` rather than on elapsed time, because
+        calendar months are 28–31 days: any "has 30 days passed?" test would wrongly
+        withhold a legitimate February renewal.
+
+        * ``subscription_cycle`` — the scheduled renewal. **Always grants.** This is
+          the normal case and must never be blocked.
+        * ``subscription_create`` / ``subscription_update`` — a new or changed
+          subscription. Grants **only on an upgrade**, i.e. a strictly higher price
+          tier than the one last granted. Same or lower is the churn arbitrage.
+        * Anything else / missing — treated as a cycle and granted. Withholding
+          credits somebody paid for is the worse of the two errors, so the unknown
+          case fails toward the customer.
+        """
+        reason = str(invoice.get("billing_reason") or "subscription_cycle")
+        if reason not in ("subscription_create", "subscription_update"):
+            return True
+        previous_id = org.last_allowance_plan_id
+        if previous_id is None:
+            return True  # never granted before — a first subscription always pays out
+        previous = self._registry.session.get(Plan, previous_id)
+        if previous is None:
+            return True  # unknown history; fail toward the customer
+        return plan.price_usd_month > previous.price_usd_month
 
     def _on_subscription_upsert(self, sub: dict[str, Any]) -> dict[str, Any]:
         customer_id = sub.get("customer")

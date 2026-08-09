@@ -88,6 +88,13 @@ class Organization(Base):
     control_plane_token_hash: Mapped[str | None] = mapped_column(
         String(64), default=None, index=True
     )
+    # The plan an allowance was LAST granted for, and when. Not the same as plan_id:
+    # the subscription webhook updates plan_id the moment a new subscription exists,
+    # so plan_id is already the new tier by the time the invoice arrives. These two
+    # are the only record of what the customer previously received, which is what
+    # the re-subscribe rule compares against (see billing._on_invoice_paid).
+    last_allowance_plan_id: Mapped[str | None] = mapped_column(ForeignKey("plans.id"), default=None)
+    last_allowance_at: Mapped[datetime | None] = mapped_column(default=None)
     created_at: Mapped[datetime] = mapped_column(default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(default=_utcnow, onupdate=_utcnow)
 

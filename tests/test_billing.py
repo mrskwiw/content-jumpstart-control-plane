@@ -18,7 +18,7 @@ from sqlalchemy.pool import StaticPool
 
 from controlplane.billing import BillingService, StripeSignatureError
 from controlplane.db import create_all
-from controlplane.models import Instance, OrgStatus, Plan
+from controlplane.models import Instance, Organization, OrgStatus, Plan
 from controlplane.plans import seed_plans
 from controlplane.registry import RegistryService
 from provisioning.types import CertStatus, InstanceRecord
@@ -293,3 +293,104 @@ def test_checkout_is_idempotent(registry):
     svc.handle_webhook(b"{}", "sig")
     svc.handle_webhook(b"{}", "sig")  # replay
     assert len(grant.calls) == 1  # granted once
+
+
+# ── re-subscribe arbitrage: subscription credits are half the top-up price ──────
+#
+# Allowance credits cost $0.50 (2 per $1); top-ups cost $1. Without a rule, a
+# customer who ran dry mid-month could cancel, re-subscribe at the same tier, and
+# keep buying at the subscription rate forever — making the top-up price fiction.
+# But withholding credits somebody actually paid for is theft, so the line is
+# drawn at "a NEW subscription at the same or a lower tier", never at renewals.
+
+
+def _invoice(reason: str | None, event_id: str = "evt_x") -> dict:
+    obj: dict[str, Any] = {"customer": "cus_123"}
+    if reason is not None:
+        obj["billing_reason"] = reason
+    return {"id": event_id, "type": "invoice.paid", "data": {"object": obj}}
+
+
+def _grant_once(registry, reason, plan_id, event_id) -> tuple[str, RecordingGrant]:
+    registry.set_organization_billing(
+        registry.session.query(Organization).one().id, plan_id=plan_id
+    )
+    grant = RecordingGrant()
+    result = _service(registry, _invoice(reason, event_id), grant).handle_webhook(b"{}", "sig")
+    return result, grant
+
+
+def test_scheduled_renewal_always_grants(registry):
+    # The normal case. Must never be blocked — and must not depend on date maths,
+    # since calendar months run 28-31 days.
+    _org_with_instance(registry)
+    first, _ = _grant_once(registry, "subscription_create", "starter", "evt_1")
+    assert first["status"] == "granted"
+
+    second, grant = _grant_once(registry, "subscription_cycle", "starter", "evt_2")
+    assert second["status"] == "granted"
+    assert grant.calls[0]["amount"] == 1000
+
+
+def test_resubscribe_at_the_same_tier_does_not_grant(registry):
+    _org_with_instance(registry)
+    _grant_once(registry, "subscription_create", "starter", "evt_1")
+
+    result, grant = _grant_once(registry, "subscription_create", "starter", "evt_2")
+
+    assert result["status"] == "no_grant"
+    assert result["reason"] == "resubscribe_same_or_lower_tier"
+    assert grant.calls == [], "re-subscribing at the same tier minted credits"
+
+
+def test_resubscribe_at_a_lower_tier_does_not_grant(registry):
+    _org_with_instance(registry)
+    _grant_once(registry, "subscription_create", "agency", "evt_1")
+
+    result, grant = _grant_once(registry, "subscription_create", "starter", "evt_2")
+
+    assert result["status"] == "no_grant"
+    assert grant.calls == []
+
+
+def test_upgrading_DOES_grant(registry):
+    # Paying for more capacity must deliver it immediately, or the upgrade is a
+    # worse deal than a fresh subscription.
+    _org_with_instance(registry)
+    _grant_once(registry, "subscription_create", "starter", "evt_1")
+
+    result, grant = _grant_once(registry, "subscription_update", "agency", "evt_2")
+
+    assert result["status"] == "granted"
+    assert grant.calls[0]["amount"] == 6000  # Agency allowance
+
+
+def test_first_ever_subscription_always_grants(registry):
+    _org_with_instance(registry)
+    result, grant = _grant_once(registry, "subscription_create", "starter", "evt_1")
+    assert result["status"] == "granted"
+    assert grant.calls[0]["amount"] == 1000
+
+
+def test_missing_billing_reason_grants(registry):
+    # Unknown shape => fail TOWARD the customer. Withholding paid-for credits is
+    # the worse error.
+    _org_with_instance(registry)
+    _grant_once(registry, "subscription_create", "starter", "evt_1")
+
+    result, grant = _grant_once(registry, None, "starter", "evt_2")
+
+    assert result["status"] == "granted"
+    assert grant.calls[0]["amount"] == 1000
+
+
+def test_downgrade_then_upgrade_back_grants_only_on_the_upgrade(registry):
+    _org_with_instance(registry)
+    _grant_once(registry, "subscription_create", "agency", "evt_1")  # granted, 6000
+    down, down_grant = _grant_once(registry, "subscription_update", "starter", "evt_2")
+    assert down["status"] == "no_grant" and down_grant.calls == []
+    # last_allowance_plan_id must still be agency — the downgrade granted nothing,
+    # so re-upgrading to agency is NOT an upgrade over what was last received.
+    back, back_grant = _grant_once(registry, "subscription_update", "agency", "evt_3")
+    assert back["status"] == "no_grant", "round-tripping the tier minted a free allowance"
+    assert back_grant.calls == []
