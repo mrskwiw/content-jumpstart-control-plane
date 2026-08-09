@@ -27,6 +27,7 @@ from controlplane.models import Instance
 from controlplane.registry import RegistryService
 
 _ALLOWANCE_ROLLOVER_DAYS = 30  # BILLING-01: plan allowance rolls over 30 days
+_TRIAL_DAYS = 30  # BILLING-01 v1.1: trial expires after 30 days; it does NOT convert
 
 
 class NoAvailableSlotError(Exception):
@@ -89,6 +90,15 @@ def claim_slot(
     writer.set_instance_config("account_state", "trial" if trial else "active")
     writer.set_instance_config("monthly_credit_allowance", str(monthly_allowance))
     writer.set_instance_config("control_plane_token", control_plane_token)
+    if trial:
+        # The trial is bounded by TIME, not by credits: at the end of the window it
+        # is over whatever balance remains. The instance's entitlement gate reads
+        # this key, and treats a missing value as "don't gate" — so failing to write
+        # it here is an unbounded free trial, not a lockout.
+        writer.set_instance_config(
+            "trial_ends_at",
+            (datetime.now(UTC) + timedelta(days=_TRIAL_DAYS)).isoformat(),
+        )
     if inst.subdomain_fqdn:
         writer.set_instance_config("canonical_domain", inst.subdomain_fqdn)
 

@@ -125,6 +125,33 @@ def test_claim_trial(registry):
     assert grant["expires_at"] is None  # trial grant doesn't expire in-window
 
 
+def test_claim_trial_records_the_end_date(registry):
+    # The trial is bounded by TIME, not credits — the instance's entitlement gate
+    # reads this key to know when to close. A missing value means the gate fails
+    # OPEN, i.e. an unbounded free trial, so writing it is the whole boundary.
+    from datetime import UTC, datetime
+
+    _provision_available_slot(registry)
+    writer = FakeWriter()
+    _claim(registry, writer, trial=True, trial_credits=3000)
+
+    raw = writer.config.get("trial_ends_at")
+    assert raw, "no trial end recorded — the trial would never expire"
+    ends = datetime.fromisoformat(raw)
+    days = (ends - datetime.now(UTC)).total_seconds() / 86400
+    assert 29.9 < days < 30.1, f"expected a 30-day window, got {days:.2f} days"
+
+
+def test_claim_non_trial_records_no_end_date(registry):
+    # A paid account is bounded by credits, not by a clock; an end date here would
+    # expire a paying customer.
+    _provision_available_slot(registry)
+    writer = FakeWriter()
+    _claim(registry, writer)
+
+    assert "trial_ends_at" not in writer.config
+
+
 def test_claim_no_available_slot_raises(registry):
     writer = FakeWriter()
     with pytest.raises(NoAvailableSlotError):
