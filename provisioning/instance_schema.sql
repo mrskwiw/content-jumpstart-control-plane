@@ -1,8 +1,8 @@
 -- VENDORED COPY — DO NOT EDIT HERE.
 --
 -- Source of truth: scripts/schema.sql in the INSTANCE APP repo
---   github.com/mrskwiw/content-jumpstart-backend @ 0a0143f
---   sha256(first16): 9a36fdd9151d43f6   vendored: 2026-08-09
+--   github.com/mrskwiw/content-jumpstart-backend @ 6e367e4
+--   sha256(first16): 555b66d2a07698da   vendored: 2026-08-10
 --
 -- Vendored because the control plane must apply this schema to each new tenant
 -- database, but it builds from its own repo and cannot reach the instance repo
@@ -830,6 +830,19 @@ ALTER TABLE team_members          ENABLE ROW LEVEL SECURITY;
 ALTER TABLE comments              ENABLE ROW LEVEL SECURITY;
 ALTER TABLE post_approvals        ENABLE ROW LEVEL SECURITY;
 
+-- ── Foreign-key indexes (AUDIT-01 / P4, 2026-08-10) ───────────────────────────
+-- Postgres does NOT auto-index foreign keys (only the referenced primary key), so
+-- an unindexed FK means a sequential scan on every join AND on every cascading
+-- delete of the parent row.
+CREATE INDEX IF NOT EXISTS ix_scheduled_posts_post_id        ON scheduled_posts(post_id);
+CREATE INDEX IF NOT EXISTS ix_post_approvals_submitted_by    ON post_approvals(submitted_by_user_id);
+CREATE INDEX IF NOT EXISTS ix_post_approvals_decided_by      ON post_approvals(decided_by_user_id);
+CREATE INDEX IF NOT EXISTS ix_client_keywords_research_id    ON client_keywords(research_result_id);
+CREATE INDEX IF NOT EXISTS ix_communications_client_id       ON communications(client_id);
+CREATE INDEX IF NOT EXISTS ix_communications_user_id         ON communications(user_id);
+CREATE INDEX IF NOT EXISTS ix_stripe_payments_package_id     ON stripe_payments(package_id);
+
 -- ── Schema version ────────────────────────────────────────────────────────────
 -- v2 (2026-07-19): deny-all RLS on all tables + idx_deliverables_file_size
-INSERT INTO schema_versions (version) VALUES (1), (2) ON CONFLICT DO NOTHING;
+-- v3 (2026-08-10): foreign-key indexes (AUDIT-01 / P4)
+INSERT INTO schema_versions (version) VALUES (1), (2), (3) ON CONFLICT DO NOTHING;
