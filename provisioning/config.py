@@ -60,7 +60,7 @@ class PlatformConfig:
 
     # ── Shared app keys injected into each instance's env (fixed lifetime) ────
     anthropic_api_key: str = ""
-    anthropic_model: str = "claude-sonnet-4-5-20250929"
+    anthropic_model: str = "claude-sonnet-5"
     stripe_secret_key: str = ""
     stripe_publishable_key: str = ""
     stripe_webhook_secret: str = ""

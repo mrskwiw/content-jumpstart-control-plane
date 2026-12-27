@@ -126,7 +126,7 @@ def platform_config_from_env() -> PlatformConfig | None:
         dns_zone_id=dns_zone,
         subdomain_zone=os.getenv("SUBDOMAIN_ZONE", "app.content-jumpstart.com"),
         anthropic_api_key=os.getenv("ANTHROPIC_API_KEY", ""),
-        anthropic_model=os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-5-20250929"),
+        anthropic_model=os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5"),
         stripe_secret_key=os.getenv("STRIPE_SECRET_KEY", ""),
         stripe_publishable_key=os.getenv("STRIPE_PUBLISHABLE_KEY", ""),
         stripe_webhook_secret=os.getenv("STRIPE_WEBHOOK_SECRET", ""),
