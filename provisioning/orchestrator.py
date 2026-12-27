@@ -65,6 +65,10 @@ def _pool_env(cfg: PlatformConfig, slot: SlotSpec, database_url: str) -> dict[st
         # would silently lose their platform connections on every deploy.
         "SETTINGS_ENCRYPTION_KEY": Fernet.generate_key().decode(),
         "CORS_ORIGINS": f"https://{slot.subdomain_fqdn}",
+        # Base of every link the instance emails (verify, reset, notifications, team
+        # invites). Unset, the backend falls back to the marketing site. Promotion to a
+        # custom domain rewrites it (controlplane.domains.promote_custom_domain).
+        "APP_BASE_URL": f"https://{slot.subdomain_fqdn}",
         # Without a transport the instance's verification gate refuses to boot
         # (Decision #236). See PlatformConfig — these are effectively required.
         "RESEND_API_KEY": cfg.resend_api_key,

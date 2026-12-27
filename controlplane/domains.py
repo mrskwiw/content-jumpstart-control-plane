@@ -30,7 +30,8 @@ def promote_custom_domain(
     kind: str = "custom_customer",
     cert_timeout: float = _CERT_TIMEOUT,
 ) -> None:
-    """Attach ``fqdn`` to the slot, wait for its cert, and make it canonical.
+    """Attach ``fqdn`` to the slot, wait for its cert, point the instance's
+    ``APP_BASE_URL`` / ``CORS_ORIGINS`` at it (redeploying), and make it canonical.
 
     On cert timeout/failure the domain row stays non-canonical (the wildcard
     subdomain remains the live canonical) and the error propagates — the caller
@@ -44,6 +45,17 @@ def promote_custom_domain(
     domain = registry.create_domain(instance_id, fqdn, kind, status.cert_status.value)
 
     host.wait_cert(inst.render_service_id, fqdn, cert_timeout)  # raises on timeout
+
+    # Email links and CORS follow the new canonical host. The old subdomain stays an
+    # allowed origin: it becomes a redirect, and sessions open on it keep working. Env
+    # changes apply only on a deploy. All of this runs BEFORE the domain is marked
+    # canonical, so a failure here leaves the promotion retryable.
+    origins = [f"https://{fqdn}"]
+    if inst.subdomain_fqdn and inst.subdomain_fqdn != fqdn:
+        origins.append(f"https://{inst.subdomain_fqdn}")
+    host.set_env_var(inst.render_service_id, "APP_BASE_URL", f"https://{fqdn}")
+    host.set_env_var(inst.render_service_id, "CORS_ORIGINS", ",".join(origins))
+    host.trigger_deploy(inst.render_service_id)
 
     registry.mark_domain_canonical(domain.id)  # cert issued + canonical + verified_at
     writer.set_instance_config("canonical_domain", fqdn)

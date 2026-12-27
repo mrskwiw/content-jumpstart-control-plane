@@ -147,6 +147,9 @@ def test_provision_happy_path() -> None:
     env = host.created_spec.env_vars
     assert env["DATABASE_URL"].startswith("postgresql://")
     assert env["CORS_ORIGINS"] == "https://slot-a.app.content-jumpstart.com"
+    # email links (verify, reset, notifications, invites) point at the slot itself,
+    # not the backend's marketing-site default
+    assert env["APP_BASE_URL"] == "https://slot-a.app.content-jumpstart.com"
     assert "PRIMARY_ADMIN_EMAIL" not in env
     assert "DEFAULT_USER_PASSWORD" not in env
     assert env["SECRET_KEY"]  # generated
