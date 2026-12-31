@@ -16,6 +16,7 @@ from collections.abc import Callable
 
 from controlplane.models import Instance
 from controlplane.registry import RegistryService
+from provisioning.storage import bucket_for_slot
 from provisioning.types import CertStatus, InstanceRecord
 
 
@@ -31,6 +32,9 @@ def _record_from_instance(inst: Instance) -> InstanceRecord:
         render_service_url=inst.render_service_url,
         subdomain_fqdn=inst.subdomain_fqdn,
         dns_record_id=inst.dns_record_id,
+        # The registry stores no bucket; it is named after the slot (and deleting a
+        # missing one is a no-op, so a slot provisioned without storage is fine).
+        storage_bucket=bucket_for_slot(inst.id),
         cert_status=CertStatus.ISSUED,
     )
 

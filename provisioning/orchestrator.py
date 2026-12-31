@@ -93,10 +93,13 @@ def _pool_env(
         "MAX_CONCURRENT_API_CALLS": "5",
         "ENFORCE_RESOURCE_OWNERSHIP": "false",
     }
+    env.update(cfg.extra_env)
     if storage is not None:
         # The instance's own private bucket (deliverables survive redeploys, #344).
-        env.update(storage.instance_env(slot.slot_id))
-    env.update(cfg.extra_env)
+        # Applied last and never overridable: a platform-wide bucket override would
+        # point every slot at one bucket, and one tenant's workspace wipe would then
+        # delete the others' deliverables.
+        env.update(_storage_env(cfg, slot, storage))
     return env
 
 
@@ -118,6 +121,18 @@ def _service_spec(
     )
 
 
+def _storage_env(cfg: PlatformConfig, slot: SlotSpec, storage: StorageProvider) -> dict[str, str]:
+    """The slot's storage env, refusing a platform ``extra_env`` that would override it."""
+    storage_env = storage.instance_env(slot.slot_id)
+    clash = sorted(set(cfg.extra_env) & set(storage_env))
+    if clash:
+        raise ProvisioningError(
+            ProvisioningStep.CREATE_BUCKET,
+            f"extra_env may not set the per-instance storage keys: {', '.join(clash)}",
+        )
+    return storage_env
+
+
 def provision_blank_instance(
     cfg: PlatformConfig,
     slot: SlotSpec,
@@ -132,6 +147,8 @@ def provision_blank_instance(
     With ``storage``, the slot also gets its own private bucket, created before the
     host service so the instance's first export already has somewhere to go.
     """
+    if storage is not None:
+        _storage_env(cfg, slot, storage)  # refuse a bad config before creating anything
     rec = InstanceRecord(slot_id=slot.slot_id, db_provider=provider_slug(db))
     db_password = secrets.token_urlsafe(_DB_PASSWORD_BYTES)
     step = ProvisioningStep.CREATE_DB
@@ -242,9 +259,10 @@ def deprovision_instance(
 ) -> None:
     """Delete every resource in ``rec`` (best-effort; reverse of create order).
 
-    With ``storage``, the slot's bucket is emptied and deleted too. Its name derives
-    from the slot id, so a record rebuilt from the registry (which stores no bucket)
-    still reaps it; a slot that never had one is a no-op (missing = fine).
+    With ``storage``, the bucket the record names (``rec.storage_bucket``) is emptied
+    and deleted too. Only a named bucket is touched: a partial from an attempt that
+    failed before creating its bucket must never empty one that happens to share
+    the slot's name.
 
     Used for cancellation/lifecycle and for reaping a failed provision's partial
     record. Every deletion is attempted even if an earlier one fails, so as much
@@ -262,9 +280,9 @@ def deprovision_instance(
             host.delete_service(rec.render_service_id)
         except ProvisioningError as exc:
             errors.append(exc)
-    if storage is not None:
+    if storage is not None and rec.storage_bucket:
         try:
-            storage.delete_bucket(rec.storage_bucket or bucket_for_slot(rec.slot_id))
+            storage.delete_bucket(rec.storage_bucket)
         except ProvisioningError as exc:
             errors.append(exc)
     if rec.db_ref:

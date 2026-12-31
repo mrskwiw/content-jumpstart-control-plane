@@ -35,7 +35,9 @@ _KEY = "service-role-SECRET"
 
 
 def _store(session: FakeSession) -> SupabaseStorageProvider:
-    return SupabaseStorageProvider(_URL + "/", _KEY, session=session)  # type: ignore[arg-type]
+    return SupabaseStorageProvider(
+        _URL + "/", _KEY, session=session, sleep=lambda _s: None  # type: ignore[arg-type]
+    )
 
 
 class FakeStorage:
@@ -57,7 +59,12 @@ class FakeStorage:
         self.deleted.append(name)
 
     def instance_env(self, slot_id: str) -> dict[str, str]:
-        return {"SUPABASE_URL": _URL, "SUPABASE_SERVICE_KEY": _KEY, "MEDIA_STORAGE_BUCKET": slot_id}
+        return {
+            "SUPABASE_URL": _URL,
+            "SUPABASE_SERVICE_KEY": _KEY,
+            "DELIVERABLE_STORAGE_BUCKET": slot_id,
+            "MEDIA_STORAGE_BUCKET": slot_id,
+        }
 
 
 # ── SupabaseStorageProvider (HTTP) ──────────────────────────────────────────────
@@ -121,6 +128,32 @@ def test_delete_bucket_failure_raises() -> None:
     with pytest.raises(ProvisioningError) as exc:
         _store(session).delete_bucket("slot-a")
     assert exc.value.step is ProvisioningStep.DELETE_BUCKET
+
+
+_NOT_EMPTY = FakeResponse(
+    409, text='{"error":"InvalidRequest","message":"The bucket you tried to delete is not empty"}'
+)
+
+
+def test_delete_waits_for_the_queued_empty_to_finish() -> None:
+    session = FakeSession([FakeResponse(200), _NOT_EMPTY, _NOT_EMPTY, FakeResponse(200)])
+    _store(session).delete_bucket("slot-a")
+    assert [m for m, _, _ in session.calls] == ["POST", "DELETE", "DELETE", "DELETE"]
+
+
+def test_delete_gives_up_when_the_bucket_never_empties() -> None:
+    session = FakeSession([FakeResponse(200)] + [_NOT_EMPTY] * 20)
+    with pytest.raises(ProvisioningError) as exc:
+        _store(session).delete_bucket("slot-a")
+    assert exc.value.step is ProvisioningStep.DELETE_BUCKET
+    assert len(session.calls) == 1 + 8  # the empty, then the first try + 7 retries
+
+
+def test_other_delete_failures_are_not_retried() -> None:
+    session = FakeSession([FakeResponse(200), FakeResponse(403, text="denied"), FakeResponse(200)])
+    with pytest.raises(ProvisioningError):
+        _store(session).delete_bucket("slot-a")
+    assert len(session.calls) == 2
 
 
 def test_empty_failure_stops_before_delete() -> None:
@@ -196,18 +229,51 @@ def test_reap_after_a_later_failure_deletes_the_bucket() -> None:
     assert db.deleted == ["ref123"]
 
 
-def test_deprovision_derives_the_bucket_for_a_record_rebuilt_from_the_registry() -> None:
+def test_failure_before_the_bucket_step_never_touches_a_bucket() -> None:
+    # A partial from an attempt that failed before creating its bucket must not
+    # empty one that shares the slot's name (e.g. from an earlier attempt).
+    db, host, dns = SupabaseProvider("wait_ready"), RenderHostProvider(), CloudflareDnsProvider()
+    storage = FakeStorage()
+    with pytest.raises(ProvisioningError):
+        provision_or_reap(_cfg(), _slot(), db, host, dns, storage=storage)  # type: ignore[arg-type]
+    assert storage.created == [] and storage.deleted == []
+
+
+def test_deprovision_deletes_the_named_bucket() -> None:
     db, host, dns = _providers()
     storage = FakeStorage()
-    rec = InstanceRecord(slot_id="slot-z", db_provider="neon", db_ref="ref9")  # no storage_bucket
+    rec = InstanceRecord(
+        slot_id="slot-z", db_provider="neon", db_ref="ref9", storage_bucket="slot-z"
+    )
     deprovision_instance(rec, db, host, dns, storage=storage)  # type: ignore[arg-type]
     assert storage.deleted == ["slot-z"]
     assert db.deleted == ["ref9"]
 
 
+def test_registry_rebuilt_record_names_the_slots_bucket() -> None:
+    from controlplane.lifecycle import _record_from_instance
+    from controlplane.models import Instance
+
+    inst = Instance(id="slot-q", db_provider="neon", subdomain_fqdn="slot-q.example.com")
+    assert _record_from_instance(inst).storage_bucket == "slot-q"
+
+
+def test_extra_env_may_not_redirect_the_bucket() -> None:
+    from dataclasses import replace
+
+    db, host, dns = _providers()
+    cfg = replace(_cfg(), extra_env={"DELIVERABLE_STORAGE_BUCKET": "shared"})
+    with pytest.raises(ProvisioningError) as exc:
+        provision_blank_instance(cfg, _slot(), db, host, dns, storage=FakeStorage())  # type: ignore[arg-type]
+    assert "DELIVERABLE_STORAGE_BUCKET" in str(exc.value)
+    assert db.calls == [] and host.calls == []  # refused before anything was created
+
+
 def test_deprovision_keeps_going_when_the_bucket_delete_fails() -> None:
     db, host, dns = _providers()
-    rec = InstanceRecord(slot_id="slot-z", db_provider="neon", db_ref="ref9")
+    rec = InstanceRecord(
+        slot_id="slot-z", db_provider="neon", db_ref="ref9", storage_bucket="slot-z"
+    )
     with pytest.raises(ProvisioningError):
         deprovision_instance(rec, db, host, dns, storage=FakeStorage("delete_bucket"))  # type: ignore[arg-type]
     assert db.deleted == ["ref9"]
@@ -229,10 +295,22 @@ def test_config_reads_the_storage_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert store.base_url == _URL
 
 
-@pytest.mark.parametrize("missing", ["STORAGE_SUPABASE_URL", "STORAGE_SUPABASE_SERVICE_KEY"])
-def test_no_storage_unless_both_are_set(
-    monkeypatch: pytest.MonkeyPatch, missing: str, caplog: pytest.LogCaptureFixture
+def test_no_storage_when_neither_is_set(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    from test_provisioning_env import _set_required
+
+    _set_required(monkeypatch)
+    monkeypatch.delenv("STORAGE_SUPABASE_URL", raising=False)
+    monkeypatch.delenv("STORAGE_SUPABASE_SERVICE_KEY", raising=False)
+    cfg = provisioning_env.platform_config_from_env()
+    assert cfg is not None  # storage is optional: provisioning still works
+    assert provisioning_env.build_storage(cfg) is None
+    assert "local disk only" in caplog.text
+
+
+@pytest.mark.parametrize("missing", ["STORAGE_SUPABASE_URL", "STORAGE_SUPABASE_SERVICE_KEY"])
+def test_half_configured_storage_refuses(monkeypatch: pytest.MonkeyPatch, missing: str) -> None:
     from test_provisioning_env import _set_required
 
     _set_required(monkeypatch)
@@ -240,9 +318,9 @@ def test_no_storage_unless_both_are_set(
     monkeypatch.setenv("STORAGE_SUPABASE_SERVICE_KEY", _KEY)
     monkeypatch.delenv(missing)
     cfg = provisioning_env.platform_config_from_env()
-    assert cfg is not None  # storage is optional: provisioning still works
-    assert provisioning_env.build_storage(cfg) is None
-    assert "local disk only" in caplog.text
+    assert cfg is not None
+    with pytest.raises(ValueError, match="set together"):
+        provisioning_env.build_storage(cfg)
 
 
 def test_refill_runner_passes_storage_to_the_refill(monkeypatch: pytest.MonkeyPatch) -> None:
