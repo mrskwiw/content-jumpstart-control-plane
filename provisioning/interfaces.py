@@ -51,6 +51,23 @@ class DatabaseProvider(Protocol):
 
 
 @runtime_checkable
+class StorageProvider(Protocol):
+    """Per-instance private file storage (deliverables, media) in a shared project."""
+
+    def create_bucket(self, name: str) -> None:
+        """Create a private bucket (idempotent: an existing one is fine)."""
+        ...
+
+    def delete_bucket(self, name: str) -> None:
+        """Empty and delete a bucket (idempotent: a missing one is fine)."""
+        ...
+
+    def instance_env(self, slot_id: str) -> dict[str, str]:
+        """Env vars that point an instance at its own bucket (contains a secret)."""
+        ...
+
+
+@runtime_checkable
 class DnsProvider(Protocol):
     """Manages the DNS records for a slot's subdomain under the wildcard zone."""
 

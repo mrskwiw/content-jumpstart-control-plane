@@ -13,7 +13,7 @@ from provisioning.errors import (
     ProvisioningStep,
     ProvisioningTimeout,
 )
-from provisioning.interfaces import DatabaseProvider, DnsProvider, HostProvider
+from provisioning.interfaces import DatabaseProvider, DnsProvider, HostProvider, StorageProvider
 from provisioning.neon import NeonProvider
 from provisioning.orchestrator import (
     deprovision_instance,
@@ -21,6 +21,7 @@ from provisioning.orchestrator import (
     provision_or_reap,
 )
 from provisioning.render import RenderHostProvider
+from provisioning.storage import SupabaseStorageProvider, bucket_for_slot
 from provisioning.supabase import SupabaseProvider
 from provisioning.types import (
     CertStatus,
@@ -60,4 +61,7 @@ __all__ = [
     "provision_blank_instance",
     "provision_or_reap",
     "deprovision_instance",
+    "StorageProvider",
+    "SupabaseStorageProvider",
+    "bucket_for_slot",
 ]

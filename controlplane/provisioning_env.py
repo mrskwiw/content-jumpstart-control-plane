@@ -14,6 +14,7 @@ like the billing/checkout capabilities.
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Callable
 from typing import Any
@@ -24,9 +25,12 @@ from controlplane.secrets import SecretStore
 from controlplane.sharding import ShardPicker
 from provisioning.cloudflare import CloudflareDnsProvider
 from provisioning.config import PlatformConfig
-from provisioning.interfaces import DatabaseProvider, DnsProvider, HostProvider
+from provisioning.interfaces import DatabaseProvider, DnsProvider, HostProvider, StorageProvider
 from provisioning.neon import NeonProvider
 from provisioning.render import RenderHostProvider
+from provisioning.storage import SupabaseStorageProvider
+
+logger = logging.getLogger(__name__)
 
 # Default per-org project ceiling used for headroom checks. Override with
 # DB_ORG_CAPACITY (SUPABASE_ORG_CAPACITY still honoured); the real ceiling depends
@@ -134,6 +138,9 @@ def platform_config_from_env() -> PlatformConfig | None:
         email_from=email_from,
         email_from_name=os.getenv("EMAIL_FROM_NAME", "Content Jumpstart"),
         email_reply_to=os.getenv("EMAIL_REPLY_TO", ""),
+        # Shared file storage: each instance gets its own private bucket there.
+        storage_supabase_url=os.getenv("STORAGE_SUPABASE_URL", "").strip(),
+        storage_service_key=os.getenv("STORAGE_SUPABASE_SERVICE_KEY", "").strip(),
         schema_sql=_schema_sql(),
     )
 
@@ -144,6 +151,21 @@ def build_providers(cfg: PlatformConfig) -> tuple[DatabaseProvider, HostProvider
     host = RenderHostProvider(cfg.render_api_key, cfg.render_workspace_id)
     dns = CloudflareDnsProvider(cfg.dns_api_token, cfg.dns_zone_id)
     return db, host, dns
+
+
+def build_storage(cfg: PlatformConfig) -> StorageProvider | None:
+    """The shared file-storage provider, or ``None`` when it isn't configured.
+
+    Unconfigured is allowed (instances then keep files on local disk, which a
+    redeploy wipes), but it is logged so the gap stays visible.
+    """
+    if cfg.storage_supabase_url and cfg.storage_service_key:
+        return SupabaseStorageProvider(cfg.storage_supabase_url, cfg.storage_service_key)
+    logger.warning(
+        "STORAGE_SUPABASE_URL / STORAGE_SUPABASE_SERVICE_KEY not set: new instances "
+        "keep deliverable files on local disk only, which a redeploy wipes"
+    )
+    return None
 
 
 def refill_runner_from_env(
@@ -160,6 +182,7 @@ def refill_runner_from_env(
     if cfg is None:
         return None
     db, host, dns = build_providers(cfg)
+    storage = build_storage(cfg)
     raw_capacity = (
         os.getenv("DB_ORG_CAPACITY")
         or os.getenv("SUPABASE_ORG_CAPACITY")
@@ -182,6 +205,7 @@ def refill_runner_from_env(
                 dns=dns,
                 shard_picker=picker.pick,
                 secret_store=secret_store,
+                storage=storage,
             )
 
     return run

@@ -22,7 +22,7 @@ from controlplane.registry import RegistryService
 from controlplane.secrets import SecretStore
 from provisioning.config import PlatformConfig, SlotSpec
 from provisioning.errors import ProvisioningError
-from provisioning.interfaces import DatabaseProvider, DnsProvider, HostProvider
+from provisioning.interfaces import DatabaseProvider, DnsProvider, HostProvider, StorageProvider
 from provisioning.orchestrator import deprovision_instance, provider_slug, provision_or_reap
 
 logger = logging.getLogger(__name__)
@@ -47,6 +47,7 @@ def refill_pool(
     secret_store: SecretStore | None = None,
     make_slot_id: Callable[[], str] = _new_slot_id,
     max_attempts: int | None = None,
+    storage: StorageProvider | None = None,
 ) -> int:
     """Provision blank slots until the pool reaches ``target``; return the count added.
 
@@ -83,7 +84,7 @@ def refill_pool(
         registry.record_event("provision_start", instance_id=inst.id, detail={"shard": shard})
         slot = SlotSpec(slot_id=slot_id, subdomain_fqdn=subdomain, db_shard=shard)
         try:
-            record = provision_or_reap(cfg, slot, db, host, dns)
+            record = provision_or_reap(cfg, slot, db, host, dns, storage=storage)
         except ProvisioningError as exc:
             registry.mark_failed(inst.id, str(exc))
             registry.record_event(
@@ -103,7 +104,7 @@ def refill_pool(
                     "provision_failed", instance_id=inst.id, detail={"step": "store_secret"}
                 )
                 try:
-                    deprovision_instance(record, db, host, dns)
+                    deprovision_instance(record, db, host, dns, storage=storage)
                 except ProvisioningError:
                     logger.error("reap after secret-store failure INCOMPLETE slot=%s", slot_id)
                 logger.error("secret-store write failed slot=%s — slot reaped", slot_id)

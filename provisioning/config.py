@@ -75,6 +75,13 @@ class PlatformConfig:
     email_from_name: str = "Content Jumpstart"
     email_reply_to: str = ""
 
+    # ── Shared file storage (optional) ───────────────────────────────────────
+    # One platform-owned Supabase project; every instance gets its own private
+    # bucket there for deliverables and media (instance BUGS #344). Both empty ⇒
+    # instances keep files on local disk, which a redeploy wipes.
+    storage_supabase_url: str = ""
+    storage_service_key: str = ""
+
     # Contents of ``scripts/schema.sql`` applied to a fresh DB.
     schema_sql: str = ""
 

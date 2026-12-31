@@ -33,3 +33,9 @@ services:
       - key: STRIPE_CHECKOUT_CANCEL_URL
         value: "https://example.com/billing/cancel"
       # STRIPE_SECRET_KEY / STRIPE_WEBHOOK_SECRET omitted -> real gateways only when set
+      # Shared file storage for new instances: each gets its own private bucket in this
+      # Supabase project (instance BUGS #344). Unset -> instances keep files on local disk.
+      - key: STORAGE_SUPABASE_URL           # https://<ref>.supabase.co
+        sync: false
+      - key: STORAGE_SUPABASE_SERVICE_KEY   # that project's service_role key — secret
+        sync: false

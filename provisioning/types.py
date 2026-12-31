@@ -100,6 +100,7 @@ class InstanceRecord:
     render_service_url: str | None = None
     subdomain_fqdn: str | None = None
     dns_record_id: str | None = None
+    storage_bucket: str | None = None  # the slot's private file bucket, if any
     cert_status: CertStatus = CertStatus.PENDING
     created_at: datetime = field(default_factory=_utcnow)
 

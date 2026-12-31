@@ -21,7 +21,8 @@ from cryptography.fernet import Fernet
 
 from provisioning.config import PlatformConfig, ServiceSpec, SlotSpec
 from provisioning.errors import ProvisioningError, ProvisioningStep
-from provisioning.interfaces import DatabaseProvider, DnsProvider, HostProvider
+from provisioning.interfaces import DatabaseProvider, DnsProvider, HostProvider, StorageProvider
+from provisioning.storage import bucket_for_slot
 from provisioning.types import CertStatus, InstanceRecord
 
 logger = logging.getLogger(__name__)
@@ -48,7 +49,12 @@ def _hostname(url: str) -> str:
     return url.split("://", 1)[-1].strip("/")
 
 
-def _pool_env(cfg: PlatformConfig, slot: SlotSpec, database_url: str) -> dict[str, str]:
+def _pool_env(
+    cfg: PlatformConfig,
+    slot: SlotSpec,
+    database_url: str,
+    storage: StorageProvider | None = None,
+) -> dict[str, str]:
     """Generic warm-pool env — NO customer identity (admin is seeded at claim).
 
     ``PRIMARY_ADMIN_EMAIL`` / ``DEFAULT_USER_PASSWORD`` are intentionally absent:
@@ -87,11 +93,19 @@ def _pool_env(cfg: PlatformConfig, slot: SlotSpec, database_url: str) -> dict[st
         "MAX_CONCURRENT_API_CALLS": "5",
         "ENFORCE_RESOURCE_OWNERSHIP": "false",
     }
+    if storage is not None:
+        # The instance's own private bucket (deliverables survive redeploys, #344).
+        env.update(storage.instance_env(slot.slot_id))
     env.update(cfg.extra_env)
     return env
 
 
-def _service_spec(cfg: PlatformConfig, slot: SlotSpec, database_url: str) -> ServiceSpec:
+def _service_spec(
+    cfg: PlatformConfig,
+    slot: SlotSpec,
+    database_url: str,
+    storage: StorageProvider | None = None,
+) -> ServiceSpec:
     return ServiceSpec(
         name=slot.slot_id,
         repo=cfg.render_repo,
@@ -100,7 +114,7 @@ def _service_spec(cfg: PlatformConfig, slot: SlotSpec, database_url: str) -> Ser
         region=cfg.render_region,
         dockerfile_path=cfg.render_dockerfile_path,
         health_check_path=cfg.render_health_check_path,
-        env_vars=_pool_env(cfg, slot, database_url),
+        env_vars=_pool_env(cfg, slot, database_url, storage),
     )
 
 
@@ -110,8 +124,14 @@ def provision_blank_instance(
     db: DatabaseProvider,
     host: HostProvider,
     dns: DnsProvider,
+    *,
+    storage: StorageProvider | None = None,
 ) -> InstanceRecord:
-    """Provision one blank, claimable warm-pool slot (or raise with a partial)."""
+    """Provision one blank, claimable warm-pool slot (or raise with a partial).
+
+    With ``storage``, the slot also gets its own private bucket, created before the
+    host service so the instance's first export already has somewhere to go.
+    """
     rec = InstanceRecord(slot_id=slot.slot_id, db_provider=provider_slug(db))
     db_password = secrets.token_urlsafe(_DB_PASSWORD_BYTES)
     step = ProvisioningStep.CREATE_DB
@@ -142,9 +162,15 @@ def provision_blank_instance(
         step = ProvisioningStep.CONNECTION_STRING
         rec.db_connection_string = db.connection_string(project.ref, db_password)
 
+        # 1b. File storage: the instance's own private bucket
+        if storage is not None:
+            step = ProvisioningStep.CREATE_BUCKET
+            storage.create_bucket(bucket_for_slot(slot.slot_id))
+            rec.storage_bucket = bucket_for_slot(slot.slot_id)
+
         # 2. Host service (generic pool env — no customer identity yet)
         step = ProvisioningStep.CREATE_SERVICE
-        service = host.create_service(_service_spec(cfg, slot, rec.db_connection_string))
+        service = host.create_service(_service_spec(cfg, slot, rec.db_connection_string, storage))
         rec.render_service_id = service.service_id
         rec.render_service_url = service.url
 
@@ -184,6 +210,8 @@ def provision_or_reap(
     db: DatabaseProvider,
     host: HostProvider,
     dns: DnsProvider,
+    *,
+    storage: StorageProvider | None = None,
 ) -> InstanceRecord:
     """Provision a slot; on failure, reap the partial before re-raising (S-01.1f).
 
@@ -193,11 +221,11 @@ def provision_or_reap(
     provisioning error is what propagates (it is the actionable one).
     """
     try:
-        return provision_blank_instance(cfg, slot, db, host, dns)
+        return provision_blank_instance(cfg, slot, db, host, dns, storage=storage)
     except ProvisioningError as exc:
         if exc.partial is not None:
             try:
-                deprovision_instance(exc.partial, db, host, dns)
+                deprovision_instance(exc.partial, db, host, dns, storage=storage)
                 logger.info("reaped partial after failed provision slot=%s", slot.slot_id)
             except ProvisioningError:
                 logger.error("reap after failed provision INCOMPLETE slot=%s", slot.slot_id)
@@ -209,8 +237,14 @@ def deprovision_instance(
     db: DatabaseProvider,
     host: HostProvider,
     dns: DnsProvider,
+    *,
+    storage: StorageProvider | None = None,
 ) -> None:
     """Delete every resource in ``rec`` (best-effort; reverse of create order).
+
+    With ``storage``, the slot's bucket is emptied and deleted too. Its name derives
+    from the slot id, so a record rebuilt from the registry (which stores no bucket)
+    still reaps it; a slot that never had one is a no-op (missing = fine).
 
     Used for cancellation/lifecycle and for reaping a failed provision's partial
     record. Every deletion is attempted even if an earlier one fails, so as much
@@ -226,6 +260,11 @@ def deprovision_instance(
     if rec.render_service_id:
         try:
             host.delete_service(rec.render_service_id)
+        except ProvisioningError as exc:
+            errors.append(exc)
+    if storage is not None:
+        try:
+            storage.delete_bucket(rec.storage_bucket or bucket_for_slot(rec.slot_id))
         except ProvisioningError as exc:
             errors.append(exc)
     if rec.db_ref:
