@@ -255,3 +255,38 @@ def test_a_failed_checkpoint_still_marks_the_slot_failed(registry: RegistryServi
         pytest.fail("checkpoint failure escaped refill")
     inst = registry.get_instance("slot-a")
     assert inst.state == InstanceState.FAILED.value
+
+
+@pytest.mark.parametrize("failing_call", [1, 2])
+def test_a_failed_pre_create_checkpoint_never_reaps_the_skipped_resource(
+    failing_call: int,
+) -> None:
+    # Checkpoint 1 precedes the bucket create, checkpoint 2 the login create.
+    from test_orchestrator import CloudflareDnsProvider, RenderHostProvider, SupabaseProvider, _slot
+    from test_orchestrator import _cfg as orch_cfg
+
+    from provisioning import provision_or_reap
+
+    calls = {"n": 0}
+
+    def checkpoint(rec):  # type: ignore[no-untyped-def]
+        calls["n"] += 1
+        if calls["n"] == failing_call:
+            raise RuntimeError("registry down")
+
+    storage = FakeStorage()
+    with pytest.raises(ProvisioningError):
+        provision_or_reap(
+            orch_cfg(),
+            _slot(),
+            SupabaseProvider(),
+            RenderHostProvider(),
+            CloudflareDnsProvider(),
+            storage=storage,  # type: ignore[arg-type]
+            checkpoint=checkpoint,
+        )
+    if failing_call == 1:
+        assert storage.calls == []  # bucket never created, never deleted
+    else:
+        # the bucket was created and is reaped; the login was never created
+        assert storage.calls == ["create_bucket:slot-a", "delete_bucket:slot-a"]

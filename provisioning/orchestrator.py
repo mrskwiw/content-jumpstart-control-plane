@@ -204,7 +204,11 @@ def provision_blank_instance(
             step = ProvisioningStep.CREATE_BUCKET
             bucket = bucket_for_slot(slot.slot_id)
             rec.storage_bucket = bucket
-            _checkpoint(checkpoint, rec)
+            try:
+                _checkpoint(checkpoint, rec)
+            except Exception:
+                rec.storage_bucket = None  # never created: nothing to reap
+                raise
             try:
                 storage.create_bucket(bucket)
             except ResourceNotCreated:
@@ -213,7 +217,11 @@ def provision_blank_instance(
                 raise
             step = ProvisioningStep.CREATE_STORAGE_USER
             rec.storage_login_created = True
-            _checkpoint(checkpoint, rec)
+            try:
+                _checkpoint(checkpoint, rec)
+            except Exception:
+                rec.storage_login_created = False  # never created: nothing to reap
+                raise
             try:
                 storage_env = storage.create_instance_credentials(slot.slot_id, bucket)
             except ResourceNotCreated:
