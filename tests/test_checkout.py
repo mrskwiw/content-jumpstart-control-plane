@@ -1,7 +1,8 @@
 """BILLING-01 — CheckoutService composes Stripe Checkout params (outbound half).
 
 Fully dependency-injected: a fake CheckoutGateway records the params (no Stripe SDK /
-no network). Asserts price selection (monthly vs annual), top-up unit amount + quantity,
+no network). Asserts monthly price selection (annual was dropped 2027-01-01),
+top-up unit amount + quantity,
 and that the credits metadata matches what the webhook side reads back.
 """
 
@@ -37,7 +38,6 @@ def registry() -> Iterator[RegistryService]:
         seed_plans(s)
         plan = s.get(Plan, "starter")
         plan.stripe_price_id_month = "price_month"
-        plan.stripe_price_id_year = "price_year"
         s.commit()
         yield reg
 
@@ -88,11 +88,12 @@ def test_subscription_checkout_uses_monthly_price(registry):
     assert call["metadata"] == {"org_id": org_id, "plan_id": "starter"}
 
 
-def test_subscription_checkout_annual_uses_year_price(registry):
+@pytest.mark.parametrize("method", ["subscription_checkout", "change_plan"])
+def test_there_is_no_annual_option(registry, method):
+    # Billing is monthly only (Terms section 6); the annual path is gone, not hidden.
     org_id = _org(registry)
-    gw = FakeGateway()
-    _service(registry, gw).subscription_checkout(org_id, "starter", annual=True)
-    assert gw.subscription_calls[0]["price_id"] == "price_year"
+    with pytest.raises(TypeError):
+        getattr(_service(registry, FakeGateway()), method)(org_id, "starter", annual=True)
 
 
 def test_subscription_checkout_missing_price_raises(registry):
@@ -146,10 +147,10 @@ def _org_with_sub(reg, *, sub="sub_1"):
 def test_change_plan_switches_subscription_price(registry):
     org_id = _org_with_sub(registry)
     gw = FakeGateway()
-    _service(registry, gw).change_plan(org_id, "starter", annual=True)
+    _service(registry, gw).change_plan(org_id, "starter")
 
     assert len(gw.update_calls) == 1
-    assert gw.update_calls[0] == {"subscription_id": "sub_1", "price_id": "price_year"}
+    assert gw.update_calls[0] == {"subscription_id": "sub_1", "price_id": "price_month"}
 
 
 def test_change_plan_monthly_price(registry):

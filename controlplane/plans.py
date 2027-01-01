@@ -1,8 +1,8 @@
 """The locked subscription plans (BILLING-01) as seed data.
 
 Pricing locked 2026-07-30: Starter $500 / Freelancer $1,500 / Agency $3,000 per
-month at 2 credits/$ (1,000 / 3,000 / 6,000 credits). Annual = 10× monthly (two
-months free). All features on all tiers; all allow credit top-ups.
+month at 2 credits/$ (1,000 / 3,000 / 6,000 credits), billed monthly only (the annual
+option was dropped 2027-01-01). All features on all tiers; all allow credit top-ups.
 """
 
 from __future__ import annotations
@@ -13,8 +13,6 @@ from sqlalchemy.orm import Session
 
 from controlplane.models import Plan
 
-_ANNUAL_MONTHS = 10  # annual billing = 10× monthly (2 months free)
-
 
 @dataclass(frozen=True)
 class PlanSpec:
@@ -22,10 +20,6 @@ class PlanSpec:
     name: str
     price_usd_month: int
     monthly_credit_allowance: int
-
-    @property
-    def annual_price_usd(self) -> int:
-        return self.price_usd_month * _ANNUAL_MONTHS
 
 
 PLANS: tuple[PlanSpec, ...] = (
@@ -46,7 +40,6 @@ def seed_plans(session: Session) -> None:
                     name=spec.name,
                     price_usd_month=spec.price_usd_month,
                     monthly_credit_allowance=spec.monthly_credit_allowance,
-                    annual_price_usd=spec.annual_price_usd,
                     allows_credit_topup=True,
                 )
             )
@@ -54,6 +47,5 @@ def seed_plans(session: Session) -> None:
             plan.name = spec.name
             plan.price_usd_month = spec.price_usd_month
             plan.monthly_credit_allowance = spec.monthly_credit_allowance
-            plan.annual_price_usd = spec.annual_price_usd
             plan.allows_credit_topup = True
     session.commit()

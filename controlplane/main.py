@@ -17,7 +17,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from controlplane.billing import (
     BillingService,
@@ -171,8 +171,11 @@ async def stripe_webhook(request: Request) -> dict[str, Any]:
 
 
 class SubscriptionCheckoutRequest(BaseModel):
+    # Monthly only (annual dropped 2027-01-01). Unknown fields are refused so an old
+    # client sending "annual": true gets a 422, not a monthly charge it didn't ask for.
+    model_config = ConfigDict(extra="forbid")
+
     plan_id: str
-    annual: bool = False
 
 
 class TopupCheckoutRequest(BaseModel):
@@ -180,8 +183,9 @@ class TopupCheckoutRequest(BaseModel):
 
 
 class ChangePlanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")  # see SubscriptionCheckoutRequest
+
     plan_id: str
-    annual: bool = False
 
 
 class CheckoutUrlResponse(BaseModel):
@@ -220,7 +224,7 @@ def create_subscription_checkout(
         org = _authenticated_org(registry, request)
         service = _checkout_service(request, registry)
         try:
-            url = service.subscription_checkout(org.id, body.plan_id, annual=body.annual)
+            url = service.subscription_checkout(org.id, body.plan_id)
         except CheckoutError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     return CheckoutUrlResponse(checkout_url=url)
@@ -248,7 +252,7 @@ def change_plan(body: ChangePlanRequest, request: Request) -> dict[str, str]:
         org = _authenticated_org(registry, request)
         service = _checkout_service(request, registry)
         try:
-            service.change_plan(org.id, body.plan_id, annual=body.annual)
+            service.change_plan(org.id, body.plan_id)
         except CheckoutError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"status": "plan_changed", "plan_id": body.plan_id}

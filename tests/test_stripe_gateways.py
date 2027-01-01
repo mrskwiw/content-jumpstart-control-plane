@@ -139,10 +139,10 @@ def test_update_subscription_swaps_line_item_price(monkeypatch):
     )
     gw = StripeCheckoutGateway(api_key="sk")
 
-    gw.update_subscription(subscription_id="sub_1", price_id="price_year")
+    gw.update_subscription(subscription_id="sub_1", price_id="price_new")
 
     assert modified["sid"] == "sub_1"
-    assert modified["items"] == [{"id": "si_1", "price": "price_year"}]
+    assert modified["items"] == [{"id": "si_1", "price": "price_new"}]
     assert modified["proration_behavior"] == "create_prorations"
 
 
