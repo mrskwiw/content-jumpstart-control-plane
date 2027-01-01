@@ -44,12 +44,19 @@ class StripeWebhookGateway:
 
     def construct_event(self, payload: bytes, sig_header: str) -> dict[str, Any]:
         try:
-            event = stripe.Webhook.construct_event(  # type: ignore[no-untyped-call]
+            stripe.Webhook.construct_event(  # type: ignore[no-untyped-call]
                 payload, sig_header, self._secret
             )
         except stripe.SignatureVerificationError as exc:  # bad/forged signature
             raise StripeSignatureError(str(exc)) from exc
-        return cast("dict[str, Any]", _to_plain(event))
+        # Read the event from the exact bytes just verified. construct_event returns a
+        # StripeObject, which from stripe-python v15 is no Mapping, so _to_plain left
+        # it as-is and every handler's .get() crashed on real events (BUGS #371).
+        text = payload.decode("utf-8") if isinstance(payload, bytes) else payload
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise StripeSignatureError("event must be a JSON object")
+        return cast("dict[str, Any]", _to_plain(data))
 
 
 class StripeCheckoutGateway:
@@ -57,6 +64,18 @@ class StripeCheckoutGateway:
 
     def __init__(self, *, api_key: str) -> None:
         self._api_key = api_key
+
+    def create_customer(
+        self, *, email: str, name: str, metadata: dict[str, str], idempotency_key: str
+    ) -> str:
+        customer = stripe.Customer.create(
+            api_key=self._api_key,
+            email=email,
+            name=name,
+            metadata=metadata,
+            idempotency_key=idempotency_key,
+        )
+        return str(customer.id)
 
     def subscription_session(
         self,
@@ -145,6 +164,9 @@ class StubWebhookGateway:
 
 class StubCheckoutGateway:
     """No-Stripe checkout gateway: returns deterministic stub URLs, makes no API call."""
+
+    def create_customer(self, *, metadata: dict[str, str], **kwargs: Any) -> str:
+        return f"cus_stub_{metadata.get('org_id', 'org')}"
 
     def subscription_session(self, **kwargs: Any) -> str:
         return "https://stub.checkout.local/subscription"

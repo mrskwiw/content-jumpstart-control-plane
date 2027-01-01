@@ -22,6 +22,9 @@ from controlplane.registry import RegistryService
 # $1 per credit for one-time top-ups (D-BILL: top-ups $1/credit, never expire).
 _TOPUP_UNIT_CENTS = 100
 
+# The top-up sizes customers may buy (owner, 2027-01-01, BUGS #371).
+TOPUP_AMOUNTS: tuple[int, ...] = (100, 500, 1_000, 2_500)
+
 
 class CheckoutError(Exception):
     """Checkout could not be created (unknown org/plan, missing Stripe price id)."""
@@ -29,6 +32,12 @@ class CheckoutError(Exception):
 
 class CheckoutGateway(Protocol):
     """The outbound Stripe surface — create a Checkout session, return its URL."""
+
+    def create_customer(
+        self, *, email: str, name: str, metadata: dict[str, str], idempotency_key: str
+    ) -> str:
+        """Create a Stripe customer and return its id."""
+        ...
 
     def subscription_session(
         self,
@@ -79,6 +88,35 @@ class CheckoutService:
             raise CheckoutError(f"unknown organization: {organization_id}")
         return org
 
+    def _customer(self, org: Organization) -> str:
+        """The org's Stripe customer, created and saved on its first checkout.
+
+        Every webhook finds the org by this id (invoice.paid carries nothing else), so
+        it must exist before any payment does. The idempotency key makes a retried
+        first checkout reuse the same customer (BUGS #371).
+        """
+        if org.stripe_customer_id:
+            return org.stripe_customer_id
+        customer_id = self._gateway.create_customer(
+            email=org.billing_email,
+            name=org.name,
+            metadata={"org_id": org.id},
+            idempotency_key=f"cj-org-customer-{org.id}",
+        )
+        self._registry.set_organization_stripe_customer(org.id, customer_id)
+        return customer_id
+
+    def _return_urls(self, org: Organization) -> tuple[str, str]:
+        """Send the buyer back to their own workspace's Credits tab after Checkout.
+
+        Falls back to the configured URLs when the org has no workspace hostname.
+        """
+        host = self._registry.workspace_host(org.id)
+        if not host:
+            return self._success_url, self._cancel_url
+        base = f"https://{host}/dashboard/settings?tab=credits&checkout="
+        return base + "success", base + "cancelled"
+
     def subscription_checkout(self, organization_id: str, plan_id: str) -> str:
         """Start a subscription Checkout for a plan, at its monthly price.
 
@@ -91,11 +129,12 @@ class CheckoutService:
         price_id = plan.stripe_price_id_month
         if not price_id:
             raise CheckoutError(f"plan {plan_id} has no Stripe monthly price id")
+        success_url, cancel_url = self._return_urls(org)
         return self._gateway.subscription_session(
-            customer_id=org.stripe_customer_id,
+            customer_id=self._customer(org),
             price_id=price_id,
-            success_url=self._success_url,
-            cancel_url=self._cancel_url,
+            success_url=success_url,
+            cancel_url=cancel_url,
             metadata={"org_id": org.id, "plan_id": plan.id},
         )
 
@@ -126,15 +165,17 @@ class CheckoutService:
         The ``credits`` metadata written here is what the ``checkout.session.completed``
         webhook grants as a never-expiring lot.
         """
-        if credits <= 0:
-            raise CheckoutError("credits must be a positive integer")
+        if credits not in TOPUP_AMOUNTS:
+            sizes = ", ".join(f"{n:,}" for n in TOPUP_AMOUNTS)
+            raise CheckoutError(f"top-ups come in {sizes} credits")
         org = self._org(organization_id)
+        success_url, cancel_url = self._return_urls(org)
         return self._gateway.payment_session(
-            customer_id=org.stripe_customer_id,
+            customer_id=self._customer(org),
             unit_amount_cents=_TOPUP_UNIT_CENTS,
             quantity=credits,
-            product_name=f"{credits} credits",
-            success_url=self._success_url,
-            cancel_url=self._cancel_url,
+            product_name=f"{credits:,} Content Jumpstart credits",
+            success_url=success_url,
+            cancel_url=cancel_url,
             metadata={"org_id": org.id, "credits": str(credits)},
         )

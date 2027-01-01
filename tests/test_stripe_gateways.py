@@ -6,6 +6,7 @@ translation, and object conversion are fully testable here.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -32,10 +33,15 @@ def test_webhook_construct_event_returns_plain_dict(monkeypatch):
         type="invoice.paid",
         data=_FakeStripeObj(object=_FakeStripeObj(customer="cus_1")),
     )
+    # The SDK only verifies; the event is read from the verified bytes, because on
+    # stripe-python v15 its return value is no Mapping (BUGS #371).
     monkeypatch.setattr(stripe.Webhook, "construct_event", lambda *a, **k: event)
+    payload = json.dumps(
+        {"id": "evt_1", "type": "invoice.paid", "data": {"object": {"customer": "cus_1"}}}
+    ).encode()
 
     gw = StripeWebhookGateway(api_key="sk_test", webhook_secret="whsec")
-    out = gw.construct_event(b"{}", "sig")
+    out = gw.construct_event(payload, "sig")
 
     assert out == {"id": "evt_1", "type": "invoice.paid", "data": {"object": {"customer": "cus_1"}}}
     assert type(out) is dict  # detached from the SDK Mapping type

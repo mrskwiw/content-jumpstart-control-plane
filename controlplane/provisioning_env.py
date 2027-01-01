@@ -134,6 +134,13 @@ def platform_config_from_env() -> PlatformConfig | None:
         stripe_secret_key=os.getenv("STRIPE_SECRET_KEY", ""),
         stripe_publishable_key=os.getenv("STRIPE_PUBLISHABLE_KEY", ""),
         stripe_webhook_secret=os.getenv("STRIPE_WEBHOOK_SECRET", ""),
+        # Where instances reach this control plane. Render sets RENDER_EXTERNAL_URL on
+        # every web service; CONTROL_PLANE_PUBLIC_URL overrides it (e.g. a custom domain).
+        control_plane_url=(
+            os.getenv("CONTROL_PLANE_PUBLIC_URL") or os.getenv("RENDER_EXTERNAL_URL") or ""
+        )
+        .strip()
+        .rstrip("/"),
         resend_api_key=resend_key,
         email_from=email_from,
         email_from_name=os.getenv("EMAIL_FROM_NAME", "Content Jumpstart"),

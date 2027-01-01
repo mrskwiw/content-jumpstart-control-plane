@@ -225,3 +225,19 @@ def test_inline_schema_wins_over_the_bundled_copy(monkeypatch: pytest.MonkeyPatc
     cfg = platform_config_from_env()
     assert cfg is not None
     assert cfg.schema_sql == "CREATE TABLE only_this (id int);"
+
+
+def test_control_plane_url_prefers_the_explicit_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_required(monkeypatch)
+    monkeypatch.setenv("RENDER_EXTERNAL_URL", "https://cp.onrender.com")
+    monkeypatch.setenv("CONTROL_PLANE_PUBLIC_URL", "https://billing.example.com/")
+    cfg = platform_config_from_env()
+    assert cfg is not None and cfg.control_plane_url == "https://billing.example.com"
+
+
+def test_control_plane_url_falls_back_to_renders_own_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_required(monkeypatch)
+    monkeypatch.delenv("CONTROL_PLANE_PUBLIC_URL", raising=False)
+    monkeypatch.setenv("RENDER_EXTERNAL_URL", "https://cp.onrender.com")
+    cfg = platform_config_from_env()
+    assert cfg is not None and cfg.control_plane_url == "https://cp.onrender.com"

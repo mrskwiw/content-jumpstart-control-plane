@@ -63,6 +63,20 @@ credential reaches one tenant's files, and deleting that login revokes it.
   set. It provisions two throwaway instances, proves that neither can reach the
   other's files, and tears both down.
 
+## Billing: one Stripe webhook, top-ups through here (BUGS #371)
+
+- Stripe allows 16 webhook destinations per account, so there is exactly one:
+  `POST /webhooks/stripe` on this service. Instances get no webhook secret, which
+  keeps their own Stripe checkout off (instance BUGS #370).
+- Instances start checkouts here (`/checkout/topup`, `/checkout/subscription`) with
+  the per-org token written into their `instance_config` at claim. Top-ups come in
+  100 / 500 / 1,000 / 2,500 credits at $1 each (`checkout.TOPUP_AMOUNTS`).
+- An org's Stripe customer is created on its first checkout and saved, because every
+  webhook finds the org by customer id. Buyers return to
+  `https://<workspace>/dashboard/settings?tab=credits&checkout=success|cancelled`.
+- Instances learn this service's address as `CONTROL_PLANE_URL`, from
+  `CONTROL_PLANE_PUBLIC_URL` or else Render's `RENDER_EXTERNAL_URL`.
+
 ## Dev
 
 ```bash

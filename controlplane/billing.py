@@ -213,11 +213,28 @@ class BillingService:
             return True  # unknown history; fail toward the customer
         return plan.price_usd_month > previous.price_usd_month
 
+    def _org_for(self, obj: dict[str, Any]) -> Organization | None:
+        """The org a Checkout session or subscription belongs to.
+
+        By Stripe customer first; else by the ``org_id`` this control plane wrote into
+        the object's metadata when it created the session (the event is signed, so
+        that metadata is ours). A metadata match links the customer to the org if it
+        has none, so later invoices find it by customer (BUGS #371).
+        """
+        customer_id = obj.get("customer")
+        if customer_id:
+            org = self._registry.get_organization_by_stripe_customer(customer_id)
+            if org is not None:
+                return org
+        org_id = (obj.get("metadata") or {}).get("org_id")
+        org = self._registry.session.get(Organization, org_id) if org_id else None
+        if org is not None and customer_id and not org.stripe_customer_id:
+            self._registry.set_organization_stripe_customer(org.id, customer_id)
+        return org
+
     def _on_subscription_upsert(self, sub: dict[str, Any]) -> dict[str, Any]:
         customer_id = sub.get("customer")
-        org = (
-            self._registry.get_organization_by_stripe_customer(customer_id) if customer_id else None
-        )
+        org = self._org_for(sub)
         if org is None:
             return {"status": "no_org", "customer": customer_id}
 
@@ -260,9 +277,7 @@ class BillingService:
             return {"status": "ignored_mode", "mode": session.get("mode")}
 
         customer_id = session.get("customer")
-        org = (
-            self._registry.get_organization_by_stripe_customer(customer_id) if customer_id else None
-        )
+        org = self._org_for(session)
         if org is None:
             return {"status": "no_org", "customer": customer_id}
 

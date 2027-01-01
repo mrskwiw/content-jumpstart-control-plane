@@ -245,6 +245,34 @@ class RegistryService:
             self.session.query(Instance).filter(Instance.organization_id == organization_id).all()
         )
 
+    def set_organization_stripe_customer(self, organization_id: str, customer_id: str) -> None:
+        """Link an org to its Stripe customer (webhooks find the org by this id)."""
+        org = self.session.get(Organization, organization_id)
+        if org is None:
+            raise RegistryError(f"unknown organization: {organization_id}")
+        org.stripe_customer_id = customer_id
+        self.session.commit()
+
+    def workspace_host(self, organization_id: str) -> str | None:
+        """The hostname an org's workspace is served on, for Checkout return links.
+
+        The instance's canonical custom domain if it has one, else its wildcard
+        subdomain; None when the org has no instance with a hostname.
+        """
+        for inst in self.list_organization_instances(organization_id):
+            if inst.deprovisioned_at is not None:
+                continue
+            canonical = (
+                self.session.query(Domain)
+                .filter(Domain.instance_id == inst.id, Domain.is_canonical.is_(True))
+                .first()
+            )
+            if canonical is not None:
+                return canonical.hostname
+            if inst.subdomain_fqdn:
+                return inst.subdomain_fqdn
+        return None
+
     def set_organization_billing(
         self,
         organization_id: str,

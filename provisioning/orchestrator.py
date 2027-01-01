@@ -84,11 +84,13 @@ def _pool_env(
         "EMAIL_REPLY_TO": cfg.email_reply_to,
         "ANTHROPIC_API_KEY": cfg.anthropic_api_key,
         "ANTHROPIC_MODEL": cfg.anthropic_model,
-        # NOTE: under B1 the instance stops handling Stripe (S-01.4/B-01.5); kept
-        # here until that retirement so a current-build instance boots cleanly.
+        # The owner accepts the platform Stripe keys on instances (hosts they control,
+        # BUGS #369). The webhook secret is NOT passed: it signs only the control
+        # plane's endpoint, and without one the instance's own checkout stays off, so
+        # every payment goes through the control plane and its one webhook (#370/#371).
         "STRIPE_SECRET_KEY": cfg.stripe_secret_key,
         "STRIPE_PUBLISHABLE_KEY": cfg.stripe_publishable_key,
-        "STRIPE_WEBHOOK_SECRET": cfg.stripe_webhook_secret,
+        "CONTROL_PLANE_URL": cfg.control_plane_url,
         "DEBUG_MODE": "false",
         "PARALLEL_GENERATION": "true",
         "MAX_CONCURRENT_API_CALLS": "5",

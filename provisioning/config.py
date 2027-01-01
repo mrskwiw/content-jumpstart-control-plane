@@ -64,6 +64,9 @@ class PlatformConfig:
     stripe_secret_key: str = ""
     stripe_publishable_key: str = ""
     stripe_webhook_secret: str = ""
+    # The control plane's public base URL, given to each instance as CONTROL_PLANE_URL
+    # so it can start top-up / subscription checkouts there (BUGS #371).
+    control_plane_url: str = ""
 
     # ── Outbound email for the instance ──────────────────────────────────────
     # NOT optional in practice: a provisioned instance runs with DEBUG_MODE=false
