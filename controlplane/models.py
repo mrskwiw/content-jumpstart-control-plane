@@ -64,10 +64,10 @@ class Plan(Base):
     name: Mapped[str] = mapped_column(String(64))
     price_usd_month: Mapped[int]
     monthly_credit_allowance: Mapped[int]
-    annual_price_usd: Mapped[int | None] = mapped_column(default=None)  # 10x monthly
     allows_credit_topup: Mapped[bool] = mapped_column(default=True)
     stripe_price_id_month: Mapped[str | None] = mapped_column(String(128), default=None)
-    stripe_price_id_year: Mapped[str | None] = mapped_column(String(128), default=None)
+    # Monthly only: the annual price and its Stripe price id were dropped 2027-01-01.
+    # Registries created earlier keep those two columns (nullable, now unmapped).
 
 
 class Organization(Base):

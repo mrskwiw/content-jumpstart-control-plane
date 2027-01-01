@@ -79,19 +79,18 @@ class CheckoutService:
             raise CheckoutError(f"unknown organization: {organization_id}")
         return org
 
-    def subscription_checkout(
-        self, organization_id: str, plan_id: str, *, annual: bool = False
-    ) -> str:
-        """Start a subscription Checkout for a plan (annual = the 10×-monthly price)."""
+    def subscription_checkout(self, organization_id: str, plan_id: str) -> str:
+        """Start a subscription Checkout for a plan, at its monthly price.
+
+        Billing is monthly only: the annual option was dropped 2027-01-01.
+        """
         org = self._org(organization_id)
         plan = self._registry.session.get(Plan, plan_id)
         if plan is None:
             raise CheckoutError(f"unknown plan: {plan_id}")
-        price_id = plan.stripe_price_id_year if annual else plan.stripe_price_id_month
+        price_id = plan.stripe_price_id_month
         if not price_id:
-            raise CheckoutError(
-                f"plan {plan_id} has no Stripe {'annual' if annual else 'monthly'} price id"
-            )
+            raise CheckoutError(f"plan {plan_id} has no Stripe monthly price id")
         return self._gateway.subscription_session(
             customer_id=org.stripe_customer_id,
             price_id=price_id,
@@ -100,7 +99,7 @@ class CheckoutService:
             metadata={"org_id": org.id, "plan_id": plan.id},
         )
 
-    def change_plan(self, organization_id: str, new_plan_id: str, *, annual: bool = False) -> None:
+    def change_plan(self, organization_id: str, new_plan_id: str) -> None:
         """Upgrade/downgrade an org's live subscription to another plan.
 
         Switches the Stripe subscription's price (Stripe prorates the charge); the
@@ -114,11 +113,9 @@ class CheckoutService:
         plan = self._registry.session.get(Plan, new_plan_id)
         if plan is None:
             raise CheckoutError(f"unknown plan: {new_plan_id}")
-        price_id = plan.stripe_price_id_year if annual else plan.stripe_price_id_month
+        price_id = plan.stripe_price_id_month
         if not price_id:
-            raise CheckoutError(
-                f"plan {new_plan_id} has no Stripe {'annual' if annual else 'monthly'} price id"
-            )
+            raise CheckoutError(f"plan {new_plan_id} has no Stripe monthly price id")
         self._gateway.update_subscription(
             subscription_id=org.stripe_subscription_id, price_id=price_id
         )

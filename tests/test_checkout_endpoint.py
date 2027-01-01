@@ -121,3 +121,18 @@ def test_checkout_unconfigured_is_503(token_and_client):
     client = TestClient(app2)
     r = client.post("/checkout/topup", json={"credits": 10}, headers=_hdr(token))
     assert r.status_code == 503
+
+
+# ── monthly only: the annual plan was dropped (owner, 2027-01-01) ────────────────
+
+
+@pytest.mark.parametrize("path", ["/checkout/subscription", "/checkout/change-plan"])
+def test_an_annual_request_is_refused_not_billed_monthly(token_and_client, path):
+    # A client still sending annual=true must get a clear 422, never a monthly
+    # charge it did not ask for (pydantic would otherwise drop the unknown field).
+    token, client = token_and_client
+    before = list(_GATEWAY.calls)
+    r = client.post(path, json={"plan_id": "starter", "annual": True}, headers=_hdr(token))
+    assert r.status_code == 422, r.text
+    assert "annual" in r.text
+    assert _GATEWAY.calls == before  # Stripe was never called

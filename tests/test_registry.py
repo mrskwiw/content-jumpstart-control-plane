@@ -57,7 +57,8 @@ def test_seed_plans(session: Session) -> None:
     assert starter is not None
     assert starter.price_usd_month == 500
     assert starter.monthly_credit_allowance == 1000  # 2 credits/$
-    assert starter.annual_price_usd == 5000  # 10x monthly
+    assert not hasattr(starter, "annual_price_usd")  # monthly only (2027-01-01)
+    assert not hasattr(starter, "stripe_price_id_year")
     agency = session.get(Plan, "agency")
     assert agency is not None
     assert agency.monthly_credit_allowance == 6000

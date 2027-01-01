@@ -219,14 +219,8 @@ class RegistryService:
         )
 
     def get_plan_by_stripe_price(self, price_id: str) -> Plan | None:
-        """Resolve the plan a Stripe subscription's monthly/annual price id maps to."""
-        return (
-            self.session.query(Plan)
-            .filter(
-                (Plan.stripe_price_id_month == price_id) | (Plan.stripe_price_id_year == price_id)
-            )
-            .first()
-        )
+        """Resolve the plan a Stripe subscription's (monthly) price id maps to."""
+        return self.session.query(Plan).filter(Plan.stripe_price_id_month == price_id).first()
 
     def list_organization_instances(self, organization_id: str) -> list[Instance]:
         """The instance(s) owned by an org (one, in the no-multitenancy model)."""
