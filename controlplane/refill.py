@@ -104,6 +104,9 @@ def refill_pool(
                 checkpoint=_checkpointer(registry, inst.id),
             )
         except ProvisioningError as exc:
+            # A failed checkpoint write (wrapped into this error) leaves the session
+            # needing a rollback; committed claims are unaffected.
+            registry.session.rollback()
             if exc.partial is not None:
                 # Whatever the immediate reap could not delete stays on the row.
                 registry.record_storage_ownership(inst.id, exc.partial)
@@ -127,8 +130,10 @@ def refill_pool(
                 try:
                     deprovision_instance(record, db, host, dns, storage=storage)
                 except ProvisioningError:
-                    registry.record_storage_ownership(inst.id, record)
                     logger.error("reap after secret-store failure INCOMPLETE slot=%s", slot_id)
+                # Success or not, the row must match what is left (the checkpoints
+                # recorded both claims before the store write).
+                registry.record_storage_ownership(inst.id, record)
                 logger.error("secret-store write failed slot=%s — slot reaped", slot_id)
                 continue
 

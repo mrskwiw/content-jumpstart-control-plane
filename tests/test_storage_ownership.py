@@ -206,3 +206,52 @@ def test_postgres_adds_columns_with_if_not_exists() -> None:
         cpdb._add_missing_columns(engine)
     sql = [str(c.args[0]) for c in conn.execute.call_args_list]
     assert sql and all("ADD COLUMN IF NOT EXISTS" in s for s in sql)
+
+
+def test_a_secret_store_failure_with_a_clean_reap_clears_the_claims(
+    registry: RegistryService,
+) -> None:
+    class BrokenStore:
+        def put(self, ref: str, value: str) -> None:
+            raise RuntimeError("store down")
+
+    refill_pool(
+        target=1,
+        registry=registry,
+        cfg=_cfg(),
+        db=HappyDb(),  # type: ignore[arg-type]
+        host=HappyHost(),  # type: ignore[arg-type]
+        dns=HappyDns(),  # type: ignore[arg-type]
+        shard_picker=lambda: "org1",
+        make_slot_id=lambda: "slot-a",
+        max_attempts=1,
+        secret_store=BrokenStore(),  # type: ignore[arg-type]
+        storage=FakeStorage(),  # type: ignore[arg-type]
+    )
+    registry.session.expire_all()  # read what was committed
+    inst = registry.get_instance("slot-a")
+    assert inst.storage_bucket is None and inst.storage_login_created is False
+
+
+def test_a_failed_checkpoint_still_marks_the_slot_failed(registry: RegistryService) -> None:
+    # The pool must not count a dead PROVISIONING row as capacity.
+    from sqlalchemy.exc import OperationalError
+
+    real = registry.record_storage_ownership
+    calls = {"n": 0}
+
+    def flaky(instance_id, rec):  # type: ignore[no-untyped-def]
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # A failed flush: the session now refuses all work until rolled back.
+            registry.get_instance(instance_id).db_provider = None  # NOT NULL
+            registry.session.commit()
+        return real(instance_id, rec)
+
+    registry.record_storage_ownership = flaky  # type: ignore[method-assign]
+    try:
+        _refill(registry, FakeStorage())
+    except OperationalError:  # pragma: no cover - the bug this guards against
+        pytest.fail("checkpoint failure escaped refill")
+    inst = registry.get_instance("slot-a")
+    assert inst.state == InstanceState.FAILED.value
