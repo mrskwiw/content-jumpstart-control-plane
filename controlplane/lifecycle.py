@@ -16,7 +16,6 @@ from collections.abc import Callable
 
 from controlplane.models import Instance
 from controlplane.registry import RegistryService
-from provisioning.storage import bucket_for_slot
 from provisioning.types import CertStatus, InstanceRecord
 
 
@@ -32,14 +31,9 @@ def _record_from_instance(inst: Instance) -> InstanceRecord:
         render_service_url=inst.render_service_url,
         subdomain_fqdn=inst.subdomain_fqdn,
         dns_record_id=inst.dns_record_id,
-        # The registry stores no bucket or login; both are named after the slot.
-        # They are this slot's own only if provisioning completed, which is what
-        # render_service_id records (record_provisioned sets it, past the storage
-        # steps). A FAILED row, e.g. one refused because the slot's bucket already
-        # existed, must never reap that bucket. Deleting a missing one is a no-op,
-        # so a slot provisioned without storage is fine.
-        storage_bucket=bucket_for_slot(inst.id) if inst.render_service_id else None,
-        storage_login_created=bool(inst.render_service_id),
+        # Only the storage the registry says this slot owns.
+        storage_bucket=inst.storage_bucket,
+        storage_login_created=bool(inst.storage_login_created),
         cert_status=CertStatus.ISSUED,
     )
 
@@ -62,6 +56,8 @@ def deprovision_claimed(
     try:
         reap(record)
     except Exception as exc:  # noqa: BLE001 — surface + mark FAILED for retry
+        # The reaper cleared what it deleted; keep the rest for the retry.
+        registry.record_storage_ownership(instance_id, record)
         registry.record_event(
             "deprovision_failed", instance_id=instance_id, detail={"error": str(exc)}
         )

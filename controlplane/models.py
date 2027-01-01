@@ -16,7 +16,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import ForeignKey, String, Text
+from sqlalchemy import Boolean, ForeignKey, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.types import JSON
 
@@ -121,6 +121,12 @@ class Instance(Base):
     render_service_id: Mapped[str | None] = mapped_column(String(128), default=None)
     render_service_url: Mapped[str | None] = mapped_column(String(255), default=None)
     dns_record_id: Mapped[str | None] = mapped_column(String(128), default=None)
+    # Shared-storage resources this slot owns (BUGS #344). Written as provisioning
+    # proceeds and after each failed teardown, so a retry reaps exactly these and
+    # never a bucket or login the slot didn't create. Null/false on rows from
+    # before shared storage: those never reap storage.
+    storage_bucket: Mapped[str | None] = mapped_column(String(128), default=None)
+    storage_login_created: Mapped[bool] = mapped_column(Boolean, default=False)
     secret_ref: Mapped[str | None] = mapped_column(String(255), default=None)
     subdomain_fqdn: Mapped[str | None] = mapped_column(String(255), default=None)
     schema_version: Mapped[str | None] = mapped_column(String(64), default=None)

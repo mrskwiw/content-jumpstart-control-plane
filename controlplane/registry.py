@@ -151,9 +151,19 @@ class RegistryService:
         inst.render_service_id = record.render_service_id
         inst.render_service_url = record.render_service_url
         inst.dns_record_id = record.dns_record_id
+        inst.storage_bucket = record.storage_bucket
+        inst.storage_login_created = record.storage_login_created
         inst.subdomain_fqdn = record.subdomain_fqdn
         inst.secret_ref = secret_ref  # DSN lives in the secrets manager, not here
         self._transition(inst, InstanceState.AVAILABLE)
+        self.session.commit()
+        return inst
+
+    def record_storage_ownership(self, instance_id: str, record: InstanceRecord) -> Instance:
+        """Persist the shared-storage resources ``record`` says the slot still owns."""
+        inst = self.get_instance(instance_id)
+        inst.storage_bucket = record.storage_bucket
+        inst.storage_login_created = record.storage_login_created
         self.session.commit()
         return inst
 

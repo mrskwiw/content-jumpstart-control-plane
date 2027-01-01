@@ -86,6 +86,9 @@ def refill_pool(
         try:
             record = provision_or_reap(cfg, slot, db, host, dns, storage=storage)
         except ProvisioningError as exc:
+            if exc.partial is not None:
+                # Whatever the immediate reap could not delete stays on the row.
+                registry.record_storage_ownership(inst.id, exc.partial)
             registry.mark_failed(inst.id, str(exc))
             registry.record_event(
                 "provision_failed", instance_id=inst.id, detail={"step": exc.step.value}
@@ -106,6 +109,7 @@ def refill_pool(
                 try:
                     deprovision_instance(record, db, host, dns, storage=storage)
                 except ProvisioningError:
+                    registry.record_storage_ownership(inst.id, record)
                     logger.error("reap after secret-store failure INCOMPLETE slot=%s", slot_id)
                 logger.error("secret-store write failed slot=%s — slot reaped", slot_id)
                 continue

@@ -31,7 +31,7 @@ from provisioning import (
     provision_blank_instance,
     provision_or_reap,
 )
-from provisioning.errors import ProvisioningStep
+from provisioning.errors import ProvisioningStep, ResourceNotCreated
 from provisioning.interfaces import StorageProvider
 from provisioning.storage import (
     STORAGE_ENV_KEYS,
@@ -60,15 +60,22 @@ def _store(session: FakeSession) -> SupabaseStorageProvider:
 
 
 class FakeStorage:
-    """Records calls; can fail one of them."""
+    """Records calls; can fail one of them.
 
-    def __init__(self, fail_at: str | None = None) -> None:
+    A failing create is a definite refusal (ResourceNotCreated) unless
+    ``lost=True``, which models a lost response (timeout/5xx): it may exist.
+    """
+
+    def __init__(self, fail_at: str | None = None, *, lost: bool = False) -> None:
         self.fail_at = fail_at
+        self.lost = lost
         self.calls: list[str] = []
 
     def _maybe_fail(self, name: str, step: ProvisioningStep) -> None:
         self.calls.append(name)
         if self.fail_at == name:
+            if name.startswith("create_") and not self.lost:
+                raise ResourceNotCreated(step, "forced refusal")
             raise ProvisioningError(step, "forced")
 
     def env_keys(self) -> frozenset[str]:
@@ -117,9 +124,23 @@ def test_create_bucket_is_private_and_uses_the_service_key() -> None:
 def test_an_existing_bucket_is_refused_not_adopted(status: int) -> None:
     # Adopting it would let a later failure in this attempt reap someone's files.
     body = '{"statusCode":"409","error":"Duplicate","message":"The resource already exists"}'
-    with pytest.raises(ProvisioningError) as exc:
+    with pytest.raises(ResourceNotCreated) as exc:
         _store(FakeSession([FakeResponse(status, text=body)])).create_bucket("slot-a")
     assert exc.value.step is ProvisioningStep.CREATE_BUCKET
+
+
+@pytest.mark.parametrize("status", [500, 503])
+def test_a_create_server_error_is_ambiguous(status: int) -> None:
+    # The bucket may exist: not a ResourceNotCreated, so the caller keeps its claim.
+    with pytest.raises(ProvisioningError) as exc:
+        _store(FakeSession([FakeResponse(status, text="oops")])).create_bucket("slot-a")
+    assert not isinstance(exc.value, ResourceNotCreated)
+
+
+def test_a_create_timeout_is_ambiguous() -> None:
+    with pytest.raises(ProvisioningError) as exc:
+        _store(FakeSession([requests.ReadTimeout("lost")])).create_instance_credentials("s", "s")
+    assert not isinstance(exc.value, ResourceNotCreated)
 
 
 def test_create_bucket_failure_raises_without_the_key() -> None:
@@ -288,7 +309,7 @@ def test_user_ids_are_stable_and_distinct() -> None:
 )
 def test_an_existing_user_is_refused_not_reset(conflict: FakeResponse) -> None:
     session = FakeSession([conflict, FakeResponse(200, {})])
-    with pytest.raises(ProvisioningError) as exc:
+    with pytest.raises(ResourceNotCreated) as exc:
         _store(session).create_instance_credentials("slot-a", "slot-a")
     assert exc.value.step is ProvisioningStep.CREATE_STORAGE_USER
     assert len(session.calls) == 1  # no password reset of someone else's login
@@ -363,6 +384,28 @@ def test_bucket_failure_keeps_the_db_in_the_partial_and_creates_no_service() -> 
     assert exc.value.partial is not None and exc.value.partial.db_ref == "ref123"
     assert exc.value.partial.storage_bucket is None
     assert host.calls == []
+
+
+@pytest.mark.parametrize("fail", ["create_bucket:slot-a", "create_user:slot-a"])
+def test_a_lost_create_response_is_still_reaped(fail: str) -> None:
+    # A timeout may have created it: keep the claim, so the reaper deletes it.
+    db, host, dns = _providers()
+    storage = FakeStorage(fail, lost=True)
+    with pytest.raises(ProvisioningError):
+        provision_or_reap(_cfg(), _slot(), db, host, dns, storage=storage)  # type: ignore[arg-type]
+    assert "delete_bucket:slot-a" in storage.calls
+    assert ("delete_user:slot-a" in storage.calls) is (fail == "create_user:slot-a")
+
+
+def test_a_failed_reap_leaves_the_claims_it_could_not_clear() -> None:
+    db, host, dns = SupabaseProvider(), RenderHostProvider("wait_healthy"), CloudflareDnsProvider()
+    storage = FakeStorage("delete_bucket:slot-a")
+    with pytest.raises(ProvisioningError) as exc:
+        provision_or_reap(_cfg(), _slot(), db, host, dns, storage=storage)  # type: ignore[arg-type]
+    partial = exc.value.partial
+    assert partial is not None
+    assert partial.storage_bucket == "slot-a"  # still there: kept for the retry
+    assert partial.storage_login_created is False  # deleted: cleared
 
 
 def test_a_refused_login_survives_the_rollback() -> None:
@@ -441,7 +484,7 @@ def test_deprovision_keeps_going_when_storage_teardown_fails(fail: str) -> None:
     assert db.deleted == ["ref9"]
 
 
-def test_a_provisioned_registry_row_owns_its_bucket_and_login() -> None:
+def test_a_registry_row_reaps_only_the_storage_it_records() -> None:
     from controlplane.lifecycle import _record_from_instance
     from controlplane.models import Instance
 
@@ -449,19 +492,26 @@ def test_a_provisioned_registry_row_owns_its_bucket_and_login() -> None:
         id="slot-q",
         db_provider="neon",
         subdomain_fqdn="slot-q.example.com",
-        render_service_id="srv-1",  # set by record_provisioned, past the storage steps
+        storage_bucket="slot-q",
+        storage_login_created=True,
     )
     rec = _record_from_instance(inst)
     assert rec.storage_bucket == "slot-q" and rec.storage_login_created is True
 
 
-def test_a_failed_registry_row_never_reaps_storage() -> None:
-    # e.g. refused because the slot's bucket already existed: a later lifecycle
-    # cleanup of that FAILED row must not empty the bucket it refused to adopt.
+def test_a_row_without_recorded_storage_never_reaps_it() -> None:
+    # A FAILED row refused because the slot's bucket existed, or a slot provisioned
+    # before shared storage was enabled (render_service_id set, no storage
+    # recorded): neither may touch a bucket or login it never created.
     from controlplane.lifecycle import _record_from_instance
     from controlplane.models import Instance
 
-    inst = Instance(id="slot-q", db_provider="neon", subdomain_fqdn="slot-q.example.com")
+    inst = Instance(
+        id="slot-q",
+        db_provider="neon",
+        subdomain_fqdn="slot-q.example.com",
+        render_service_id="srv-1",
+    )
     rec = _record_from_instance(inst)
     assert rec.storage_bucket is None and rec.storage_login_created is False
     db, host, dns = _providers()

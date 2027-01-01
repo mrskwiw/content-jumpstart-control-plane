@@ -66,3 +66,12 @@ class ProvisioningError(Exception):
 
 class ProvisioningTimeout(ProvisioningError):
     """A step exceeded its timeout (DB not ready, cert not issued, unhealthy)."""
+
+
+class ResourceNotCreated(ProvisioningError):
+    """A create call was definitely refused (a 4xx answer): nothing was made.
+
+    Distinct from a plain :class:`ProvisioningError` on a create, which may be a
+    lost response (timeout, 5xx) after the resource was in fact created. Only
+    this one lets the caller drop its provisional claim to the resource.
+    """

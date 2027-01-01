@@ -1,0 +1,153 @@
+"""Storage ownership survives in the registry across failed teardowns (BUGS #344).
+
+A slot's shared-storage bucket and login are recorded on its registry row as
+provisioning creates them, and cleared only when their deletion succeeds. A
+retry reloads exactly what is still owned, so it finishes the job, and a row
+that never owned storage never touches it.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+import pytest
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+from test_instance_storage import FakeStorage
+from test_refill import HappyDb, HappyDns, HappyHost, _cfg
+
+from controlplane.db import create_all
+from controlplane.lifecycle import _record_from_instance, deprovision_claimed
+from controlplane.models import InstanceState
+from controlplane.refill import refill_pool
+from controlplane.registry import RegistryService
+from provisioning import deprovision_instance
+from provisioning.errors import ProvisioningError, ProvisioningStep
+
+
+@pytest.fixture
+def registry() -> Iterator[RegistryService]:
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool, future=True
+    )
+    create_all(engine)
+    factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False, future=True)
+    with factory() as s:
+        yield RegistryService(s)
+
+
+class FailingHost(HappyHost):
+    def wait_healthy(self, service_id, health_path, timeout):  # type: ignore[no-untyped-def]
+        raise ProvisioningError(ProvisioningStep.WAIT_HEALTHY, "unhealthy")
+
+
+def _refill(registry: RegistryService, storage: FakeStorage, host: object = None) -> None:
+    refill_pool(
+        target=1,
+        registry=registry,
+        cfg=_cfg(),
+        db=HappyDb(),  # type: ignore[arg-type]
+        host=host or HappyHost(),  # type: ignore[arg-type]
+        dns=HappyDns(),  # type: ignore[arg-type]
+        shard_picker=lambda: "org1",
+        make_slot_id=lambda: "slot-a",
+        max_attempts=1,
+        storage=storage,  # type: ignore[arg-type]
+    )
+
+
+def test_a_provisioned_slot_records_its_storage(registry: RegistryService) -> None:
+    _refill(registry, FakeStorage())
+    inst = registry.get_instance("slot-a")
+    assert inst.state == InstanceState.AVAILABLE.value
+    assert inst.storage_bucket == "slot-a" and inst.storage_login_created is True
+
+
+def test_a_failed_immediate_reap_keeps_what_is_left_then_a_retry_finishes(
+    registry: RegistryService,
+) -> None:
+    # Host fails, and the rollback can't delete the bucket: the FAILED row must
+    # still say the bucket is owned, so a later cleanup retry deletes it.
+    _refill(registry, FakeStorage("delete_bucket:slot-a"), host=FailingHost())
+    inst = registry.get_instance("slot-a")
+    assert inst.state == InstanceState.FAILED.value
+    assert inst.storage_bucket == "slot-a"
+    assert inst.storage_login_created is False  # that deletion succeeded
+
+    storage = FakeStorage()
+
+    def reap(rec):  # type: ignore[no-untyped-def]
+        deprovision_instance(rec, HappyDb(), HappyHost(), HappyDns(), storage=storage)  # type: ignore[arg-type]
+
+    deprovision_claimed(registry, "slot-a", reap=reap)
+    assert storage.calls == ["delete_bucket:slot-a"]  # only what was still owned
+    assert registry.get_instance("slot-a").state == InstanceState.DEPROVISIONED.value
+
+
+def test_a_refused_bucket_is_never_reaped_by_a_later_cleanup(registry: RegistryService) -> None:
+    _refill(registry, FakeStorage("create_bucket:slot-a"))
+    inst = registry.get_instance("slot-a")
+    assert inst.state == InstanceState.FAILED.value
+    assert inst.storage_bucket is None and inst.storage_login_created is False
+    rec = _record_from_instance(inst)
+    storage = FakeStorage()
+    deprovision_instance(rec, HappyDb(), HappyHost(), HappyDns(), storage=storage)  # type: ignore[arg-type]
+    assert storage.calls == []
+
+
+def test_a_failed_lifecycle_reap_persists_the_remainder(registry: RegistryService) -> None:
+    _refill(registry, FakeStorage())
+    storage = FakeStorage("delete_user:slot-a")
+
+    def reap(rec):  # type: ignore[no-untyped-def]
+        deprovision_instance(rec, HappyDb(), HappyHost(), HappyDns(), storage=storage)  # type: ignore[arg-type]
+
+    with pytest.raises(ProvisioningError):
+        deprovision_claimed(registry, "slot-a", reap=reap)
+    inst = registry.get_instance("slot-a")
+    assert inst.state == InstanceState.FAILED.value
+    assert inst.storage_bucket is None  # deleted
+    assert inst.storage_login_created is True  # still to revoke
+
+
+def test_a_secret_store_failure_reap_persists_the_remainder(registry: RegistryService) -> None:
+    class BrokenStore:
+        def put(self, ref: str, value: str) -> None:
+            raise RuntimeError("store down")
+
+    refill_pool(
+        target=1,
+        registry=registry,
+        cfg=_cfg(),
+        db=HappyDb(),  # type: ignore[arg-type]
+        host=HappyHost(),  # type: ignore[arg-type]
+        dns=HappyDns(),  # type: ignore[arg-type]
+        shard_picker=lambda: "org1",
+        make_slot_id=lambda: "slot-a",
+        max_attempts=1,
+        secret_store=BrokenStore(),  # type: ignore[arg-type]
+        storage=FakeStorage("delete_bucket:slot-a"),  # type: ignore[arg-type]
+    )
+    inst = registry.get_instance("slot-a")
+    assert inst.state == InstanceState.FAILED.value
+    assert inst.storage_bucket == "slot-a"
+
+
+# ── the column migration ────────────────────────────────────────────────────────
+
+
+def test_create_all_adds_the_storage_columns_to_an_existing_table() -> None:
+    engine = create_engine("sqlite://", poolclass=StaticPool, future=True)
+    with engine.begin() as conn:  # an instances table from before shared storage
+        conn.execute(text("CREATE TABLE instances (id VARCHAR(32) PRIMARY KEY)"))
+        conn.execute(text("INSERT INTO instances (id) VALUES ('old')"))
+    create_all(engine)
+    create_all(engine)  # idempotent
+    cols = {c["name"] for c in inspect(engine).get_columns("instances")}
+    assert {"storage_bucket", "storage_login_created"} <= cols
+    with engine.connect() as conn:
+        row = conn.execute(
+            text("SELECT storage_bucket, storage_login_created FROM instances")
+        ).one()
+    assert row == (None, 0)  # legacy rows own no storage

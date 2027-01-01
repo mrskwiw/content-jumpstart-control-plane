@@ -21,7 +21,7 @@ from collections.abc import Mapping
 from cryptography.fernet import Fernet
 
 from provisioning.config import PlatformConfig, ServiceSpec, SlotSpec
-from provisioning.errors import ProvisioningError, ProvisioningStep
+from provisioning.errors import ProvisioningError, ProvisioningStep, ResourceNotCreated
 from provisioning.interfaces import DatabaseProvider, DnsProvider, HostProvider, StorageProvider
 from provisioning.storage import bucket_for_slot
 from provisioning.types import CertStatus, InstanceRecord
@@ -184,13 +184,24 @@ def provision_blank_instance(
         # 1b. File storage: the instance's own private bucket and scoped login
         storage_env: dict[str, str] | None = None
         if storage is not None:
+            # Each claim is recorded BEFORE its create: a lost response (timeout,
+            # 5xx) may have created it, so it must be reaped. Only a definite
+            # refusal drops the claim, leaving a pre-existing resource untouched.
             step = ProvisioningStep.CREATE_BUCKET
             bucket = bucket_for_slot(slot.slot_id)
-            storage.create_bucket(bucket)
             rec.storage_bucket = bucket
+            try:
+                storage.create_bucket(bucket)
+            except ResourceNotCreated:
+                rec.storage_bucket = None
+                raise
             step = ProvisioningStep.CREATE_STORAGE_USER
-            storage_env = storage.create_instance_credentials(slot.slot_id, bucket)
             rec.storage_login_created = True
+            try:
+                storage_env = storage.create_instance_credentials(slot.slot_id, bucket)
+            except ResourceNotCreated:
+                rec.storage_login_created = False
+                raise
 
         # 2. Host service (generic pool env — no customer identity yet)
         step = ProvisioningStep.CREATE_SERVICE
@@ -293,14 +304,19 @@ def deprovision_instance(
     # The host service is gone by now, so nothing uploads during this. Files first,
     # then the login: Supabase can refuse to delete a user that still owns storage
     # objects. A failed bucket delete still revokes the login.
+    # Each claim is cleared only once its deletion succeeded, so after a partial
+    # failure ``rec`` says exactly what is still owned; callers persist that for
+    # the retry.
     if storage is not None and rec.storage_bucket:
         try:
             storage.delete_bucket(rec.storage_bucket)
+            rec.storage_bucket = None
         except ProvisioningError as exc:
             errors.append(exc)
     if storage is not None and rec.storage_login_created:
         try:
             storage.delete_instance_credentials(rec.slot_id)
+            rec.storage_login_created = False
         except ProvisioningError as exc:
             errors.append(exc)
     if rec.db_ref:

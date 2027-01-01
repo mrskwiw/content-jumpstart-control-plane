@@ -31,7 +31,7 @@ from collections.abc import Callable
 
 import requests
 
-from provisioning.errors import ProvisioningError, ProvisioningStep
+from provisioning.errors import ProvisioningError, ProvisioningStep, ResourceNotCreated
 
 logger = logging.getLogger(__name__)
 
@@ -173,10 +173,24 @@ class SupabaseStorageProvider:
         body = (resp.text or "")[:_MAX_BODY]
         return ProvisioningError(step, f"{action}: HTTP {resp.status_code} {body}".rstrip())
 
+    @staticmethod
+    def _create_failed(
+        step: ProvisioningStep, action: str, resp: requests.Response
+    ) -> ProvisioningError:
+        """A failed create: definite (4xx, nothing made) or ambiguous (5xx)."""
+        body = (resp.text or "")[:_MAX_BODY]
+        message = f"{action}: HTTP {resp.status_code} {body}".rstrip()
+        if 400 <= resp.status_code < 500:
+            return ResourceNotCreated(step, message)
+        return ProvisioningError(step, message)
+
     # ── buckets ──────────────────────────────────────────────────────────────
 
     def create_bucket(self, name: str) -> None:
         """Create a private bucket. One that already exists is an error, not adopted.
+
+        A refusal (4xx) raises :class:`ResourceNotCreated`; a lost answer (timeout,
+        5xx) raises plain :class:`ProvisioningError`, since the bucket may exist.
 
         Every provision attempt has a fresh slot id, so an existing bucket belongs
         to someone else (or an earlier attempt's leftovers). Adopting it would put
@@ -194,7 +208,7 @@ class SupabaseStorageProvider:
         if resp.ok:
             logger.info("storage bucket created name=%s", name)
             return
-        raise self._fail(ProvisioningStep.CREATE_BUCKET, action, resp)
+        raise self._create_failed(ProvisioningStep.CREATE_BUCKET, action, resp)
 
     def _object_keys(self, bucket: str, action: str) -> list[str]:
         """Every object key in the bucket (the list API returns one folder level)."""
@@ -263,8 +277,9 @@ class SupabaseStorageProvider:
         """Create the instance's Auth user and return its env vars.
 
         An existing user for the slot is an error, not reset: like the bucket, it
-        can only come from something other than this attempt. The returned env is
-        the only copy of the password.
+        can only come from something other than this attempt. Failures are
+        reported as in :meth:`create_bucket`. The returned env is the only copy
+        of the password.
         """
         action = f"create storage user for {slot_id}"
         user_id = storage_user_id(slot_id)
@@ -284,7 +299,7 @@ class SupabaseStorageProvider:
             json={"id": user_id, **attrs},
         )
         if not resp.ok:
-            raise self._fail(ProvisioningStep.CREATE_STORAGE_USER, action, resp)
+            raise self._create_failed(ProvisioningStep.CREATE_STORAGE_USER, action, resp)
         logger.info("storage user created slot=%s", slot_id)
         return {
             "SUPABASE_URL": self.base_url,
