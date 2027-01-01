@@ -60,7 +60,13 @@ class RecordingGrant:
         self.calls: list[dict[str, Any]] = []
 
     def __call__(
-        self, instance: Instance, amount: int, source: str, expires_at: datetime | None
+        self,
+        instance: Instance,
+        amount: int,
+        source: str,
+        expires_at: datetime | None,
+        *,
+        key: str = "",
     ) -> str:
         self.calls.append(
             {"instance": instance.id, "amount": amount, "source": source, "expires_at": expires_at}
@@ -210,7 +216,10 @@ class _FakeOwnerWriter:
     def owner_user_id(self) -> str:
         return "owner-uid"
 
-    def grant_credits(self, *, user_id: str, amount: int, source: str, expires_at=None) -> str:  # type: ignore[no-untyped-def]
+    def grant_credits(  # type: ignore[no-untyped-def]
+        self, *, user_id: str, amount: int, source: str, expires_at=None, key=None
+    ) -> str:
+        self.key = key
         self.granted = {
             "user_id": user_id,
             "amount": amount,
@@ -226,9 +235,10 @@ def test_grant_credits_for_credits_the_owner_account():
     writer = _FakeOwnerWriter()
     grant = grant_credits_for(lambda _inst: writer)  # type: ignore[arg-type,return-value]
 
-    lot = grant(object(), 500, "topup", None)  # type: ignore[arg-type]
+    lot = grant(object(), 500, "topup", None, key="topup:cs_1")  # type: ignore[arg-type]
 
     assert lot == "lot-x"
+    assert writer.key == "topup:cs_1"  # the fulfilment key reaches the writer
     assert writer.granted == {
         "user_id": "owner-uid",
         "amount": 500,
@@ -244,7 +254,15 @@ def _checkout(credits, *, mode="payment", customer="cus_123", event_id="evt_co")
     return {
         "id": event_id,
         "type": "checkout.session.completed",
-        "data": {"object": {"mode": mode, "customer": customer, "metadata": {"credits": credits}}},
+        "data": {
+            "object": {
+                "id": f"cs_{event_id}",
+                "mode": mode,
+                "payment_status": "paid",
+                "customer": customer,
+                "metadata": {"credits": credits},
+            }
+        },
     }
 
 

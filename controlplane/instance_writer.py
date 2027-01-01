@@ -23,6 +23,9 @@ from datetime import UTC, datetime
 import bcrypt
 from sqlalchemy import Engine, create_engine, text
 
+# Namespace for keyed credit lots (uuid5 of the fulfilment key).
+_LOT_KEY_NAMESPACE = uuid.UUID("6f1c2f5e-3b0e-4c61-9a57-0c8d1e1f7a01")
+
 
 class InstanceWriteError(Exception):
     """A direct instance-database write could not complete (e.g. no owner account)."""
@@ -109,16 +112,23 @@ class InstanceWriter:
         amount: int,
         source: str,
         expires_at: datetime | None = None,
+        key: str | None = None,
     ) -> str:
-        """Insert a credit lot (e.g. the trial allowance); returns the lot id."""
-        lot_id = uuid.uuid4().hex
+        """Insert a credit lot (e.g. the trial allowance); returns the lot id.
+
+        With ``key`` (e.g. ``topup:<checkout session id>``) the lot id is derived from
+        it and a repeat insert is a no-op, so a webhook retried after a crash between
+        this write and the event record cannot mint a second lot (Codex on #371).
+        """
+        lot_id = uuid.uuid5(_LOT_KEY_NAMESPACE, key).hex if key else uuid.uuid4().hex
         now = datetime.now(UTC)
         with self._engine.begin() as conn:
             conn.execute(
                 text(
                     "INSERT INTO credit_lots (id, user_id, source, amount, remaining, "
                     "expires_at, created_at) "
-                    "VALUES (:id, :uid, :src, :amt, :amt, :exp, :now)"
+                    "VALUES (:id, :uid, :src, :amt, :amt, :exp, :now) "
+                    "ON CONFLICT (id) DO NOTHING"
                 ),
                 {
                     "id": lot_id,

@@ -133,3 +133,18 @@ def test_owner_user_id_raises_when_no_superuser(engine, writer):
 
     with pytest.raises(InstanceWriteError):
         writer.owner_user_id()  # empty users table
+
+
+def test_a_keyed_grant_is_written_once(engine, writer):
+    # A webhook retry after a crash between the lot write and the event record must
+    # not mint a second lot (Codex #371): same key, same lot id, one row.
+    uid = writer.seed_admin(email="k@x.com", password="v")
+    first = writer.grant_credits(user_id=uid, amount=500, source="topup", key="cs_1:slot-a")
+    again = writer.grant_credits(user_id=uid, amount=500, source="topup", key="cs_1:slot-a")
+    other = writer.grant_credits(user_id=uid, amount=500, source="topup", key="cs_2:slot-a")
+    assert first == again != other
+    with engine.begin() as conn:
+        n = conn.execute(
+            text("SELECT COUNT(*) FROM credit_lots WHERE user_id = :u"), {"u": uid}
+        ).scalar()
+    assert n == 2

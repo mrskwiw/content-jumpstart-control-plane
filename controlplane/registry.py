@@ -253,6 +253,16 @@ class RegistryService:
         org.stripe_customer_id = customer_id
         self.session.commit()
 
+    def link_stripe_customer_if_unset(self, organization_id: str, customer_id: str) -> bool:
+        """Atomically set an org's Stripe customer only if it has none; True if set."""
+        updated = (
+            self.session.query(Organization)
+            .filter(Organization.id == organization_id, Organization.stripe_customer_id.is_(None))
+            .update({"stripe_customer_id": customer_id}, synchronize_session=False)
+        )
+        self.session.commit()
+        return updated == 1
+
     def workspace_host(self, organization_id: str) -> str | None:
         """The hostname an org's workspace is served on, for Checkout return links.
 

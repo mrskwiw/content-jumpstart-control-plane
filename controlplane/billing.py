@@ -30,11 +30,33 @@ from controlplane.registry import RegistryService
 
 _ALLOWANCE_ROLLOVER_DAYS = 30  # plan credits roll 30 days then expire (D-BILL-4)
 
+
 # (instance, amount, source, expires_at) -> lot id. In production this composes the
 # secret store + InstanceWriter.grant_credits; tests inject a recording fake. ``source``
 # is "allowance" (30-day) for subscription grants or "topup" (never-expiring) for
 # one-time purchases (D-BILL-4).
-GrantCredits = Callable[[Instance, int, str, "datetime | None"], str]
+class GrantCredits(Protocol):
+    """Credit an instance's owner with a lot; ``key`` makes a repeat a no-op."""
+
+    def __call__(
+        self, instance: Instance, amount: int, source: str, expires_at: datetime | None, *, key: str
+    ) -> str: ...
+
+
+class BillingRetryError(Exception):
+    """The event can't be applied correctly yet: answer 503 so Stripe redelivers.
+
+    Raised before anything is recorded, so the retry is processed afresh.
+    """
+
+
+class _CustomerConflict(Exception):
+    """An event's Stripe customer disagrees with the org its metadata names."""
+
+    def __init__(self, organization_id: str, customer_id: str | None) -> None:
+        super().__init__(organization_id)
+        self.organization_id = organization_id
+        self.customer_id = customer_id
 
 
 def grant_credits_for(writer_for: Callable[[Instance], InstanceWriter]) -> GrantCredits:
@@ -46,13 +68,16 @@ def grant_credits_for(writer_for: Callable[[Instance], InstanceWriter]) -> Grant
     fake. Keeps :class:`BillingService` unaware of the secret manager.
     """
 
-    def _grant(instance: Instance, amount: int, source: str, expires_at: datetime | None) -> str:
+    def _grant(
+        instance: Instance, amount: int, source: str, expires_at: datetime | None, *, key: str
+    ) -> str:
         writer = writer_for(instance)
         return writer.grant_credits(
             user_id=writer.owner_user_id(),
             amount=amount,
             source=source,
             expires_at=expires_at,
+            key=key,
         )
 
     return _grant
@@ -117,12 +142,31 @@ class BillingService:
         if etype == "invoice.paid":
             return self._on_invoice_paid(obj)
         if etype in ("customer.subscription.created", "customer.subscription.updated"):
-            return self._on_subscription_upsert(obj)
+            try:
+                return self._on_subscription_upsert(obj)
+            except _CustomerConflict as conflict:
+                return self._conflict(conflict)
         if etype == "customer.subscription.deleted":
             return self._on_subscription_deleted(obj)
-        if etype == "checkout.session.completed":
-            return self._on_checkout_completed(obj)
+        try:
+            if etype in ("checkout.session.completed", "checkout.session.async_payment_succeeded"):
+                return self._on_checkout_completed(obj)
+        except _CustomerConflict as conflict:
+            return self._conflict(conflict)
         return {"status": "ignored", "type": etype}
+
+    def _conflict(self, conflict: _CustomerConflict) -> dict[str, Any]:
+        """Apply nothing; keep the event on record for a human to reconcile."""
+        self._registry.record_event(
+            "billing.customer_conflict",
+            organization_id=conflict.organization_id,
+            detail={"event_customer": conflict.customer_id},
+        )
+        return {
+            "status": "customer_conflict",
+            "org": conflict.organization_id,
+            "customer": conflict.customer_id,
+        }
 
     def _on_invoice_paid(self, invoice: dict[str, Any]) -> dict[str, Any]:
         customer_id = invoice.get("customer")
@@ -131,12 +175,20 @@ class BillingService:
         )
         if org is None:
             return {"status": "no_org", "customer": customer_id}
-        if not org.plan_id:
-            return {"status": "no_plan", "org": org.id}
-
-        plan = self._registry.session.get(Plan, org.plan_id)
-        if plan is None:
-            return {"status": "unknown_plan", "org": org.id, "plan_id": org.plan_id}
+        lines = (invoice.get("lines") or {}).get("data")
+        if lines is not None:
+            # Grant for the plan this invoice bills. It can arrive before
+            # customer.subscription.created moves the org off its old/trial plan.
+            plan = self._plan_billed(lines)
+            if plan is None:
+                raise BillingRetryError(f"invoice {invoice.get('id')}: no known plan price")
+        else:
+            # Legacy shape without line items: fall back to the org's recorded plan.
+            if not org.plan_id:
+                return {"status": "no_plan", "org": org.id}
+            plan = self._registry.session.get(Plan, org.plan_id)
+            if plan is None:
+                return {"status": "unknown_plan", "org": org.id, "plan_id": org.plan_id}
 
         if not self._allowance_is_due(org, plan, invoice):
             # Re-subscribing at the same or a lower tier must not mint another
@@ -167,7 +219,13 @@ class BillingService:
         granted = [
             {
                 "instance": inst.id,
-                "lot": self._grant(inst, plan.monthly_credit_allowance, "allowance", expires_at),
+                "lot": self._grant(
+                    inst,
+                    plan.monthly_credit_allowance,
+                    "allowance",
+                    expires_at,
+                    key=f"allowance:{invoice.get('id')}",
+                ),
             }
             for inst in instances
         ]
@@ -185,6 +243,26 @@ class BillingService:
             "amount": plan.monthly_credit_allowance,
             "grants": granted,
         }
+
+    def _plan_billed(self, lines: list[dict[str, Any]]) -> Plan | None:
+        """The plan whose Stripe price appears on an invoice's line items.
+
+        Reads both line shapes: ``price.id`` (older API versions) and
+        ``pricing.price_details.price`` (2025+).
+        """
+        for line in lines:
+            line = line or {}
+            price = line.get("price")
+            candidates = [
+                price.get("id") if isinstance(price, dict) else price,
+                ((line.get("pricing") or {}).get("price_details") or {}).get("price"),
+            ]
+            for price_id in candidates:
+                if isinstance(price_id, str) and price_id:
+                    plan = self._registry.get_plan_by_stripe_price(price_id)
+                    if plan is not None:
+                        return plan
+        return None
 
     def _allowance_is_due(self, org: Organization, plan: Plan, invoice: dict[str, Any]) -> bool:
         """Whether this paid invoice should mint a fresh monthly allowance.
@@ -228,8 +306,14 @@ class BillingService:
                 return org
         org_id = (obj.get("metadata") or {}).get("org_id")
         org = self._registry.session.get(Organization, org_id) if org_id else None
-        if org is not None and customer_id and not org.stripe_customer_id:
-            self._registry.set_organization_stripe_customer(org.id, customer_id)
+        if org is None or not customer_id:
+            return org
+        # Link only if the org has no customer yet (atomic); a different customer
+        # already on the org means this event belongs to someone else's billing.
+        if not self._registry.link_stripe_customer_if_unset(org.id, customer_id):
+            self._registry.session.refresh(org)
+            if org.stripe_customer_id != customer_id:
+                raise _CustomerConflict(org.id, customer_id)
         return org
 
     def _on_subscription_upsert(self, sub: dict[str, Any]) -> dict[str, Any]:
@@ -275,6 +359,10 @@ class BillingService:
         """
         if session.get("mode") != "payment":
             return {"status": "ignored_mode", "mode": session.get("mode")}
+        # A delayed method completes the session unpaid; it is granted when
+        # checkout.session.async_payment_succeeded reports it paid (Codex on #371).
+        if session.get("payment_status") != "paid":
+            return {"status": "not_paid", "payment_status": session.get("payment_status")}
 
         customer_id = session.get("customer")
         org = self._org_for(session)
@@ -293,8 +381,13 @@ class BillingService:
 
         instances = self._registry.list_organization_instances(org.id)
         # source="topup", expires_at=None → never expires (D-BILL-4).
+        # Keyed by the Checkout session: completed + async_payment_succeeded, or a
+        # retry after a crash, all land on the same lot.
         granted = [
-            {"instance": inst.id, "lot": self._grant(inst, credits, "topup", None)}
+            {
+                "instance": inst.id,
+                "lot": self._grant(inst, credits, "topup", None, key=f"topup:{session.get('id')}"),
+            }
             for inst in instances
         ]
         self._registry.record_event(

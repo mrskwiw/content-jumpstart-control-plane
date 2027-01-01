@@ -207,7 +207,9 @@ class _Recorder:
     def __init__(self) -> None:
         self.calls: list[tuple[str, int, str]] = []
 
-    def __call__(self, instance: Instance, amount: int, source: str, expires_at: Any) -> str:
+    def __call__(
+        self, instance: Instance, amount: int, source: str, expires_at: Any, *, key: str = ""
+    ) -> str:
         self.calls.append((instance.id, amount, source))
         return "lot-1"
 
@@ -240,6 +242,7 @@ def test_a_topup_is_granted_by_the_org_in_its_metadata(registry):
         "data": {
             "object": {
                 "mode": "payment",
+                "payment_status": "paid",
                 "customer": "cus_unknown",
                 "metadata": {"org_id": org_id, "credits": "500"},
             }
@@ -259,6 +262,7 @@ def test_an_unknown_org_in_metadata_still_grants_nothing(registry):
         "data": {
             "object": {
                 "mode": "payment",
+                "payment_status": "paid",
                 "customer": None,
                 "metadata": {"org_id": "nope", "credits": "500"},
             }
@@ -343,3 +347,137 @@ def test_the_live_gateway_creates_customers_idempotently(monkeypatch):
     assert cid == "cus_live_1"
     assert seen["idempotency_key"] == "cj-org-customer-o1"
     assert seen["metadata"] == {"org_id": "o1"} and seen["email"] == "a@acme.com"
+
+
+# ── Codex round 1 on the control-plane change ───────────────────────────────────
+
+
+class _KeyedRecorder:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, int, str, str]] = []
+
+    def __call__(
+        self, instance: Instance, amount: int, source: str, expires_at: Any, *, key: str
+    ) -> str:
+        self.calls.append((instance.id, amount, source, key))
+        return "lot"
+
+
+def _session_event(
+    event_id: str, event_type: str, org_id: str, status: str = "paid"
+) -> dict[str, Any]:
+    return {
+        "id": event_id,
+        "type": event_type,
+        "data": {
+            "object": {
+                "id": "cs_topup_1",
+                "mode": "payment",
+                "payment_status": status,
+                "customer": None,
+                "metadata": {"org_id": org_id, "credits": "500"},
+            }
+        },
+    }
+
+
+def test_a_topup_is_keyed_by_its_checkout_session(registry):
+    org_id = _org(registry)
+    grant = _KeyedRecorder()
+    _billing(
+        registry, _session_event("evt_a", "checkout.session.completed", org_id), grant
+    ).handle_webhook(b"", "")
+    _billing(
+        registry, _session_event("evt_b", "checkout.session.async_payment_succeeded", org_id), grant
+    ).handle_webhook(b"", "")
+    # Two events for one session: both carry the same key, so the writer stores one lot.
+    assert {c[3] for c in grant.calls} == {"topup:cs_topup_1"}
+
+
+def test_an_unpaid_checkout_grants_nothing_until_it_settles(registry):
+    org_id = _org(registry)
+    grant = _KeyedRecorder()
+    result = _billing(
+        registry,
+        _session_event("evt_u", "checkout.session.completed", org_id, status="unpaid"),
+        grant,
+    ).handle_webhook(b"", "")
+    assert result["status"] == "not_paid" and grant.calls == []
+    result = _billing(
+        registry, _session_event("evt_s", "checkout.session.async_payment_succeeded", org_id), grant
+    ).handle_webhook(b"", "")
+    assert result["status"] == "topup_granted" and [c[1] for c in grant.calls] == [500]
+
+
+def _invoice(
+    event_id: str, org_customer: str, price: str, *, new_shape: bool = False
+) -> dict[str, Any]:
+    line = (
+        {"pricing": {"price_details": {"price": price}}} if new_shape else {"price": {"id": price}}
+    )
+    return {
+        "id": event_id,
+        "type": "invoice.paid",
+        "data": {
+            "object": {
+                "id": f"in_{event_id}",
+                "customer": org_customer,
+                "billing_reason": "subscription_create",
+                "lines": {"data": [line]},
+            }
+        },
+    }
+
+
+@pytest.mark.parametrize("new_shape", [False, True], ids=["price.id", "pricing.price_details"])
+def test_an_invoice_grants_the_plan_it_bills_not_the_orgs_old_one(registry, new_shape):
+    # The invoice can land before customer.subscription.created moves the org off its
+    # trial plan; the allowance must follow the price actually billed.
+    org_id = _org(registry)
+    registry.set_organization_stripe_customer(org_id, "cus_inv")
+    registry.session.get(Plan, "agency").stripe_price_id_month = "price_agency"  # type: ignore[union-attr]
+    registry.session.commit()
+    grant = _KeyedRecorder()
+    result = _billing(
+        registry, _invoice("evt_i1", "cus_inv", "price_agency", new_shape=new_shape), grant
+    ).handle_webhook(b"", "")
+    assert result["status"] == "granted" and result["amount"] == 6_000
+    assert grant.calls[0][3] == "allowance:in_evt_i1"
+
+
+def test_an_invoice_for_an_unknown_price_is_retried_not_guessed(registry):
+    from controlplane.billing import BillingRetryError
+
+    org_id = _org(registry)
+    registry.set_organization_stripe_customer(org_id, "cus_inv")
+    grant = _KeyedRecorder()
+    with pytest.raises(BillingRetryError):
+        _billing(
+            registry, _invoice("evt_i2", "cus_inv", "price_nobody_knows"), grant
+        ).handle_webhook(b"", "")
+    assert grant.calls == []
+    assert (
+        registry.get_idempotency("evt_i2") is None
+    )  # not recorded, so Stripe's retry is processed
+
+
+def test_a_customer_that_disagrees_with_the_org_changes_nothing(registry):
+    org_id = _org(registry)
+    registry.set_organization_stripe_customer(org_id, "cus_A")
+    event = {
+        "id": "evt_conflict",
+        "type": "customer.subscription.created",
+        "data": {
+            "object": {
+                "id": "sub_other",
+                "customer": "cus_B",
+                "status": "active",
+                "metadata": {"org_id": org_id},
+                "items": {"data": [{"price": {"id": "price_month"}}]},
+            }
+        },
+    }
+    result = _billing(registry, event, _KeyedRecorder()).handle_webhook(b"", "")
+    assert result["status"] == "customer_conflict"
+    org = registry.session.get(Organization, org_id)
+    assert org.stripe_customer_id == "cus_A" and org.stripe_subscription_id is None
