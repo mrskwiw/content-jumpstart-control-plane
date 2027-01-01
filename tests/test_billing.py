@@ -250,6 +250,13 @@ def test_grant_credits_for_credits_the_owner_account():
 # ── top-up Checkout (checkout.session.completed) ────────────────────────────────
 
 
+def _cents(credits: Any) -> int | None:
+    try:
+        return int(credits) * 100
+    except (TypeError, ValueError):
+        return None
+
+
 def _checkout(credits, *, mode="payment", customer="cus_123", event_id="evt_co"):
     return {
         "id": event_id,
@@ -259,6 +266,8 @@ def _checkout(credits, *, mode="payment", customer="cus_123", event_id="evt_co")
                 "id": f"cs_{event_id}",
                 "mode": mode,
                 "payment_status": "paid",
+                "amount_total": _cents(credits),
+                "currency": "usd",
                 "customer": customer,
                 "metadata": {"credits": credits},
             }

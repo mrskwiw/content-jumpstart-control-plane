@@ -243,6 +243,8 @@ def test_a_topup_is_granted_by_the_org_in_its_metadata(registry):
             "object": {
                 "mode": "payment",
                 "payment_status": "paid",
+                "amount_total": 50_000,
+                "currency": "usd",
                 "customer": "cus_unknown",
                 "metadata": {"org_id": org_id, "credits": "500"},
             }
@@ -263,6 +265,8 @@ def test_an_unknown_org_in_metadata_still_grants_nothing(registry):
             "object": {
                 "mode": "payment",
                 "payment_status": "paid",
+                "amount_total": 50_000,
+                "currency": "usd",
                 "customer": None,
                 "metadata": {"org_id": "nope", "credits": "500"},
             }
@@ -374,6 +378,8 @@ def _session_event(
                 "id": "cs_topup_1",
                 "mode": "payment",
                 "payment_status": status,
+                "amount_total": 50_000,
+                "currency": "usd",
                 "customer": None,
                 "metadata": {"org_id": org_id, "credits": "500"},
             }
@@ -481,3 +487,118 @@ def test_a_customer_that_disagrees_with_the_org_changes_nothing(registry):
     assert result["status"] == "customer_conflict"
     org = registry.session.get(Organization, org_id)
     assert org.stripe_customer_id == "cus_A" and org.stripe_subscription_id is None
+
+
+# ── Codex round 2 on the control-plane change ───────────────────────────────────
+
+
+def _second_org(reg: RegistryService) -> str:
+    org = reg.create_organization(name="Beta", billing_email="b@beta.com", plan_id="starter")
+    inst = reg.create_pool_instance(
+        db_provider="neon",
+        db_org_shard="org1",
+        subdomain_fqdn="slot-b.app.cj.com",
+        slot_id="slot-b",
+    )
+    inst.organization_id = org.id
+    reg.session.commit()
+    return org.id
+
+
+def _paid_topup(event_id: str, customer: str | None, org_id: str, **over: Any) -> dict[str, Any]:
+    obj = {
+        "id": f"cs_{event_id}",
+        "mode": "payment",
+        "payment_status": "paid",
+        "amount_total": 50_000,
+        "currency": "usd",
+        "customer": customer,
+        "metadata": {"org_id": org_id, "credits": "500"},
+    }
+    obj.update(over)
+    return {"id": event_id, "type": "checkout.session.completed", "data": {"object": obj}}
+
+
+def test_a_known_customer_naming_another_org_is_a_conflict(registry):
+    org_a, org_b = _org(registry), _second_org(registry)
+    registry.set_organization_stripe_customer(org_a, "cus_A")
+    grant = _KeyedRecorder()
+    result = _billing(registry, _paid_topup("evt_x1", "cus_A", org_b), grant).handle_webhook(
+        b"", ""
+    )
+    assert result["status"] == "customer_conflict" and grant.calls == []
+
+    sub_event = {
+        "id": "evt_x2",
+        "type": "customer.subscription.created",
+        "data": {
+            "object": {
+                "id": "sub_x",
+                "customer": "cus_A",
+                "status": "active",
+                "metadata": {"org_id": org_b},
+                "items": {"data": [{"price": {"id": "price_month"}}]},
+            }
+        },
+    }
+    assert (
+        _billing(registry, sub_event, grant).handle_webhook(b"", "")["status"]
+        == "customer_conflict"
+    )
+    assert registry.session.get(Organization, org_a).stripe_subscription_id is None
+
+
+@pytest.mark.parametrize(
+    "over",
+    [{"amount_total": 100}, {"currency": "eur"}, {"metadata": {"credits": "2500"}}],
+    ids=["underpaid", "wrong-currency", "credits-inflated"],
+)
+def test_a_topup_is_granted_only_for_the_amount_paid(registry, over):
+    org_id = _org(registry)
+    event = _paid_topup("evt_amt", None, org_id, **over)
+    if "metadata" in over:
+        event["data"]["object"]["metadata"] = {"org_id": org_id, "credits": "2500"}
+    grant = _KeyedRecorder()
+    result = _billing(registry, event, grant).handle_webhook(b"", "")
+    assert result["status"] == "amount_mismatch" and grant.calls == []
+
+
+def test_first_checkout_never_overwrites_a_customer_linked_meanwhile(registry):
+    org_id = _org(registry)
+
+    class RacingGateway(FakeGateway):
+        def create_customer(self, **kw: Any) -> str:
+            # A webhook links the org's pre-existing customer while Stripe is answering.
+            registry.link_stripe_customer_if_unset(org_id, "cus_existing")
+            return super().create_customer(**kw)
+
+    gw = RacingGateway()
+    _service(registry, gw).topup_checkout(org_id, 500)
+    assert registry.session.get(Organization, org_id).stripe_customer_id == "cus_existing"
+    assert gw.payment_calls[0]["customer_id"] == "cus_existing"
+
+
+@pytest.mark.parametrize("order", ["credit-first", "charge-first"])
+def test_a_prorated_invoice_grants_the_new_tier(registry, order):
+    org_id = _org(registry)
+    registry.set_organization_stripe_customer(org_id, "cus_pr")
+    for plan_id, price in (("starter", "price_starter"), ("agency", "price_agency")):
+        registry.session.get(Plan, plan_id).stripe_price_id_month = price  # type: ignore[union-attr]
+    registry.session.commit()
+    credit = {"amount": -50_000, "proration": True, "price": {"id": "price_starter"}}
+    charge = {"amount": 300_000, "proration": True, "price": {"id": "price_agency"}}
+    lines = [credit, charge] if order == "credit-first" else [charge, credit]
+    event = {
+        "id": f"evt_pr_{order}",
+        "type": "invoice.paid",
+        "data": {
+            "object": {
+                "id": f"in_pr_{order}",
+                "customer": "cus_pr",
+                "billing_reason": "subscription_update",
+                "lines": {"data": lines},
+            }
+        },
+    }
+    result = _billing(registry, event, _KeyedRecorder()).handle_webhook(b"", "")
+    assert result["status"] == "granted" and result["amount"] == 6_000

@@ -24,6 +24,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
+from controlplane.checkout import TOPUP_UNIT_CENTS
 from controlplane.instance_writer import InstanceWriter
 from controlplane.models import Instance, Organization, OrgStatus, Plan
 from controlplane.registry import RegistryService
@@ -250,8 +251,10 @@ class BillingService:
         Reads both line shapes: ``price.id`` (older API versions) and
         ``pricing.price_details.price`` (2025+).
         """
-        for line in lines:
-            line = line or {}
+        # A plan change bills a proration credit for the old price next to the charge
+        # for the new one; only charged lines (amount > 0) say what tier was bought.
+        charged = [ln for ln in lines if ln and (ln.get("amount") is None or ln["amount"] > 0)]
+        for line in charged:
             price = line.get("price")
             candidates = [
                 price.get("id") if isinstance(price, dict) else price,
@@ -300,11 +303,14 @@ class BillingService:
         has none, so later invoices find it by customer (BUGS #371).
         """
         customer_id = obj.get("customer")
+        org_id = (obj.get("metadata") or {}).get("org_id")
         if customer_id:
             org = self._registry.get_organization_by_stripe_customer(customer_id)
             if org is not None:
+                # The customer and the org this service wrote into metadata must agree.
+                if org_id and org_id != org.id:
+                    raise _CustomerConflict(org_id, customer_id)
                 return org
-        org_id = (obj.get("metadata") or {}).get("org_id")
         org = self._registry.session.get(Organization, org_id) if org_id else None
         if org is None or not customer_id:
             return org
@@ -378,6 +384,20 @@ class BillingService:
             return {"status": "no_credits", "org": org.id}
         if credits <= 0:
             return {"status": "no_credits", "org": org.id}
+        # Grant only what was actually paid for, at the top-up price this service
+        # charges: metadata alone must not decide the grant (Codex on #371).
+        paid = session.get("amount_total")
+        if paid != credits * TOPUP_UNIT_CENTS or str(session.get("currency", "")).lower() != "usd":
+            self._registry.record_event(
+                "billing.topup_amount_mismatch",
+                organization_id=org.id,
+                detail={
+                    "credits": credits,
+                    "amount_total": paid,
+                    "currency": session.get("currency"),
+                },
+            )
+            return {"status": "amount_mismatch", "org": org.id}
 
         instances = self._registry.list_organization_instances(org.id)
         # source="topup", expires_at=None → never expires (D-BILL-4).

@@ -20,7 +20,8 @@ from controlplane.models import Organization, Plan
 from controlplane.registry import RegistryService
 
 # $1 per credit for one-time top-ups (D-BILL: top-ups $1/credit, never expire).
-_TOPUP_UNIT_CENTS = 100
+TOPUP_UNIT_CENTS = 100  # $1 a credit
+_TOPUP_UNIT_CENTS = TOPUP_UNIT_CENTS
 
 # The top-up sizes customers may buy (owner, 2027-01-01, BUGS #371).
 TOPUP_AMOUNTS: tuple[int, ...] = (100, 500, 1_000, 2_500)
@@ -103,7 +104,12 @@ class CheckoutService:
             metadata={"org_id": org.id},
             idempotency_key=f"cj-org-customer-{org.id}",
         )
-        self._registry.set_organization_stripe_customer(org.id, customer_id)
+        # Link only if still unset: a webhook may have linked the org's existing
+        # customer while Stripe was answering, and that link must win.
+        if not self._registry.link_stripe_customer_if_unset(org.id, customer_id):
+            self._registry.session.refresh(org)
+            if org.stripe_customer_id:
+                return org.stripe_customer_id
         return customer_id
 
     def _return_urls(self, org: Organization) -> tuple[str, str]:
