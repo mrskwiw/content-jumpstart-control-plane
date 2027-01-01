@@ -35,8 +35,12 @@ def _add_missing_columns(engine: Engine) -> None:
                 continue
             present = {c["name"] for c in inspector.get_columns(table)}
             for name, ddl in columns.items():
-                if name not in present:
-                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
+                if name in present:
+                    continue
+                # PostgreSQL: IF NOT EXISTS keeps two processes starting at once
+                # from failing on the column the other just added.
+                guard = "IF NOT EXISTS " if engine.dialect.name == "postgresql" else ""
+                conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {guard}{name} {ddl}"))
 
 
 def create_all(engine: Engine) -> None:

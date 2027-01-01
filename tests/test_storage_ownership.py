@@ -151,3 +151,58 @@ def test_create_all_adds_the_storage_columns_to_an_existing_table() -> None:
             text("SELECT storage_bucket, storage_login_created FROM instances")
         ).one()
     assert row == (None, 0)  # legacy rows own no storage
+
+
+def test_claims_reach_the_row_before_each_create(registry: RegistryService) -> None:
+    # A crash mid-provision must not strand storage unrecorded.
+    seen: list[tuple[str | None, bool]] = []
+
+    class Watching(FakeStorage):
+        def create_bucket(self, name: str) -> None:
+            inst = registry.get_instance("slot-a")
+            seen.append((inst.storage_bucket, inst.storage_login_created))
+            super().create_bucket(name)
+
+        def create_instance_credentials(self, slot_id: str, bucket: str) -> dict[str, str]:
+            inst = registry.get_instance("slot-a")
+            seen.append((inst.storage_bucket, inst.storage_login_created))
+            return super().create_instance_credentials(slot_id, bucket)
+
+    _refill(registry, Watching())
+    assert seen == [("slot-a", False), ("slot-a", True)]
+
+
+def test_a_refused_create_clears_its_checkpointed_claim(registry: RegistryService) -> None:
+    _refill(registry, FakeStorage("create_user:slot-a"))
+    inst = registry.get_instance("slot-a")
+    assert inst.storage_login_created is False
+
+
+def test_owned_storage_without_a_provider_is_a_failed_teardown(registry: RegistryService) -> None:
+    _refill(registry, FakeStorage())
+
+    def reap(rec):  # type: ignore[no-untyped-def]
+        deprovision_instance(rec, HappyDb(), HappyHost(), HappyDns(), storage=None)  # type: ignore[arg-type]
+
+    with pytest.raises(ProvisioningError, match="no storage provider"):
+        deprovision_claimed(registry, "slot-a", reap=reap)
+    inst = registry.get_instance("slot-a")
+    assert inst.state == InstanceState.FAILED.value  # retryable, not DEPROVISIONED
+    assert inst.storage_bucket == "slot-a" and inst.storage_login_created is True
+
+
+def test_postgres_adds_columns_with_if_not_exists() -> None:
+    from unittest.mock import MagicMock, patch
+
+    from controlplane import db as cpdb
+
+    engine = MagicMock()
+    engine.dialect.name = "postgresql"
+    conn = engine.begin.return_value.__enter__.return_value
+    inspector = MagicMock()
+    inspector.has_table.return_value = True
+    inspector.get_columns.return_value = [{"name": "id"}]
+    with patch.object(cpdb, "inspect", return_value=inspector):
+        cpdb._add_missing_columns(engine)
+    sql = [str(c.args[0]) for c in conn.execute.call_args_list]
+    assert sql and all("ADD COLUMN IF NOT EXISTS" in s for s in sql)

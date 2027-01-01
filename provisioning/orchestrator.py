@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import logging
 import secrets
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 from cryptography.fernet import Fernet
 
@@ -135,6 +135,11 @@ def _refuse_storage_overrides(cfg: PlatformConfig, storage: StorageProvider) -> 
         )
 
 
+def _checkpoint(checkpoint: Callable[[InstanceRecord], None] | None, rec: InstanceRecord) -> None:
+    if checkpoint is not None:
+        checkpoint(rec)
+
+
 def provision_blank_instance(
     cfg: PlatformConfig,
     slot: SlotSpec,
@@ -143,8 +148,13 @@ def provision_blank_instance(
     dns: DnsProvider,
     *,
     storage: StorageProvider | None = None,
+    checkpoint: Callable[[InstanceRecord], None] | None = None,
 ) -> InstanceRecord:
     """Provision one blank, claimable warm-pool slot (or raise with a partial).
+
+    ``checkpoint(rec)`` is called each time the record's storage claims change,
+    before the create call that may make the resource, so a caller can persist
+    them and a crash mid-provision cannot strand a bucket or login unrecorded.
 
     With ``storage``, the slot also gets its own private bucket, created before the
     host service so the instance's first export already has somewhere to go.
@@ -187,20 +197,28 @@ def provision_blank_instance(
             # Each claim is recorded BEFORE its create: a lost response (timeout,
             # 5xx) may have created it, so it must be reaped. Only a definite
             # refusal drops the claim, leaving a pre-existing resource untouched.
+            # Ownership proof: the names derive from the slot id, which is fresh
+            # per attempt (uuid4, refill._new_slot_id), so no resource by these
+            # names can predate the attempt; that is why a lost response may be
+            # treated as "ours". Never reuse a slot id across attempts.
             step = ProvisioningStep.CREATE_BUCKET
             bucket = bucket_for_slot(slot.slot_id)
             rec.storage_bucket = bucket
+            _checkpoint(checkpoint, rec)
             try:
                 storage.create_bucket(bucket)
             except ResourceNotCreated:
                 rec.storage_bucket = None
+                _checkpoint(checkpoint, rec)
                 raise
             step = ProvisioningStep.CREATE_STORAGE_USER
             rec.storage_login_created = True
+            _checkpoint(checkpoint, rec)
             try:
                 storage_env = storage.create_instance_credentials(slot.slot_id, bucket)
             except ResourceNotCreated:
                 rec.storage_login_created = False
+                _checkpoint(checkpoint, rec)
                 raise
 
         # 2. Host service (generic pool env — no customer identity yet)
@@ -249,6 +267,7 @@ def provision_or_reap(
     dns: DnsProvider,
     *,
     storage: StorageProvider | None = None,
+    checkpoint: Callable[[InstanceRecord], None] | None = None,
 ) -> InstanceRecord:
     """Provision a slot; on failure, reap the partial before re-raising (S-01.1f).
 
@@ -258,7 +277,9 @@ def provision_or_reap(
     provisioning error is what propagates (it is the actionable one).
     """
     try:
-        return provision_blank_instance(cfg, slot, db, host, dns, storage=storage)
+        return provision_blank_instance(
+            cfg, slot, db, host, dns, storage=storage, checkpoint=checkpoint
+        )
     except ProvisioningError as exc:
         if exc.partial is not None:
             try:
@@ -307,6 +328,15 @@ def deprovision_instance(
     # Each claim is cleared only once its deletion succeeded, so after a partial
     # failure ``rec`` says exactly what is still owned; callers persist that for
     # the retry.
+    if storage is None and (rec.storage_bucket or rec.storage_login_created):
+        # Owned storage with no provider to delete it: fail, so the slot stays
+        # retryable instead of being marked deprovisioned with files still live.
+        errors.append(
+            ProvisioningError(
+                ProvisioningStep.DELETE_BUCKET,
+                "slot owns shared storage but no storage provider is configured",
+            )
+        )
     if storage is not None and rec.storage_bucket:
         try:
             storage.delete_bucket(rec.storage_bucket)

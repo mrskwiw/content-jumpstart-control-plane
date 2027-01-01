@@ -24,11 +24,21 @@ from provisioning.config import PlatformConfig, SlotSpec
 from provisioning.errors import ProvisioningError
 from provisioning.interfaces import DatabaseProvider, DnsProvider, HostProvider, StorageProvider
 from provisioning.orchestrator import deprovision_instance, provider_slug, provision_or_reap
+from provisioning.types import InstanceRecord
 
 logger = logging.getLogger(__name__)
 
 # Slots that count toward the pool target (ready or becoming ready).
 _POOL_STATES = (InstanceState.AVAILABLE, InstanceState.PROVISIONING)
+
+
+def _checkpointer(registry: RegistryService, instance_id: str) -> Callable[[InstanceRecord], None]:
+    """Persist a slot's storage claims as provisioning makes them (crash-safe)."""
+
+    def checkpoint(rec: InstanceRecord) -> None:
+        registry.record_storage_ownership(instance_id, rec)
+
+    return checkpoint
 
 
 def _new_slot_id() -> str:
@@ -84,7 +94,15 @@ def refill_pool(
         registry.record_event("provision_start", instance_id=inst.id, detail={"shard": shard})
         slot = SlotSpec(slot_id=slot_id, subdomain_fqdn=subdomain, db_shard=shard)
         try:
-            record = provision_or_reap(cfg, slot, db, host, dns, storage=storage)
+            record = provision_or_reap(
+                cfg,
+                slot,
+                db,
+                host,
+                dns,
+                storage=storage,
+                checkpoint=_checkpointer(registry, inst.id),
+            )
         except ProvisioningError as exc:
             if exc.partial is not None:
                 # Whatever the immediate reap could not delete stays on the row.
