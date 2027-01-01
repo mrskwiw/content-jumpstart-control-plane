@@ -37,13 +37,14 @@ from provisioning.storage import (
     STORAGE_ENV_KEYS,
     SupabaseStorageProvider,
     bucket_for_slot,
+    check_public_key,
     storage_user_email,
     storage_user_id,
 )
 
 _URL = "https://platform.supabase.co"
 _KEY = "service-role-SECRET"  # pragma: allowlist secret
-_ANON = "anon-public"
+_ANON = "sb_publishable_test"
 
 _STORAGE_ENV = {
     "STORAGE_SUPABASE_URL": _URL,
@@ -113,9 +114,12 @@ def test_create_bucket_is_private_and_uses_the_service_key() -> None:
 
 
 @pytest.mark.parametrize("status", [400, 409])
-def test_create_bucket_that_already_exists_is_fine(status: int) -> None:
+def test_an_existing_bucket_is_refused_not_adopted(status: int) -> None:
+    # Adopting it would let a later failure in this attempt reap someone's files.
     body = '{"statusCode":"409","error":"Duplicate","message":"The resource already exists"}'
-    _store(FakeSession([FakeResponse(status, text=body)])).create_bucket("slot-a")
+    with pytest.raises(ProvisioningError) as exc:
+        _store(FakeSession([FakeResponse(status, text=body)])).create_bucket("slot-a")
+    assert exc.value.step is ProvisioningStep.CREATE_BUCKET
 
 
 def test_create_bucket_failure_raises_without_the_key() -> None:
@@ -282,22 +286,12 @@ def test_user_ids_are_stable_and_distinct() -> None:
         FakeResponse(400, text='{"msg":"A user with this ID already exists"}'),
     ],
 )
-def test_an_existing_user_is_reset_not_failed(conflict: FakeResponse) -> None:
-    # A retried provision: the user survived the earlier attempt's reap.
+def test_an_existing_user_is_refused_not_reset(conflict: FakeResponse) -> None:
     session = FakeSession([conflict, FakeResponse(200, {})])
-    env = _store(session).create_instance_credentials("slot-a", "slot-a")
-    method, url, kwargs = session.calls[1]
-    assert (method, url) == ("PUT", f"{_URL}/auth/v1/admin/users/{storage_user_id('slot-a')}")
-    assert kwargs["json"]["password"] == env["SUPABASE_STORAGE_PASSWORD"]
-    assert kwargs["json"]["app_metadata"] == {"storage_bucket": "slot-a"}
-    assert "id" not in kwargs["json"]
-
-
-def test_a_failed_reset_raises() -> None:
-    session = FakeSession([FakeResponse(422, text="email_exists"), FakeResponse(500, text="x")])
     with pytest.raises(ProvisioningError) as exc:
         _store(session).create_instance_credentials("slot-a", "slot-a")
     assert exc.value.step is ProvisioningStep.CREATE_STORAGE_USER
+    assert len(session.calls) == 1  # no password reset of someone else's login
 
 
 def test_a_failed_create_raises_without_the_password() -> None:
@@ -377,17 +371,27 @@ def test_login_failure_is_reaped_with_the_bucket() -> None:
     with pytest.raises(ProvisioningError) as exc:
         provision_or_reap(_cfg(), _slot(), db, host, dns, storage=storage)  # type: ignore[arg-type]
     assert exc.value.step is ProvisioningStep.CREATE_STORAGE_USER
-    assert storage.calls[-2:] == ["delete_user:slot-a", "delete_bucket:slot-a"]
+    assert storage.calls[-2:] == ["delete_bucket:slot-a", "delete_user:slot-a"]
     assert host.calls == []
 
 
-def test_reap_after_a_later_failure_revokes_then_deletes() -> None:
+def test_reap_after_a_later_failure_deletes_files_then_the_login() -> None:
+    # Supabase can refuse to delete a user that still owns storage objects.
     db, host, dns = SupabaseProvider(), RenderHostProvider("wait_healthy"), CloudflareDnsProvider()
     storage = FakeStorage()
     with pytest.raises(ProvisioningError):
         provision_or_reap(_cfg(), _slot(), db, host, dns, storage=storage)  # type: ignore[arg-type]
-    assert storage.calls[-2:] == ["delete_user:slot-a", "delete_bucket:slot-a"]
+    assert storage.calls[-2:] == ["delete_bucket:slot-a", "delete_user:slot-a"]
     assert db.deleted == ["ref123"]
+
+
+def test_a_conflicting_bucket_is_never_reaped() -> None:
+    # A duplicate attempt followed by the failure must leave the existing bucket alone.
+    db, host, dns = _providers()
+    storage = FakeStorage("create_bucket:slot-a")
+    with pytest.raises(ProvisioningError):
+        provision_or_reap(_cfg(), _slot(), db, host, dns, storage=storage)  # type: ignore[arg-type]
+    assert storage.calls == ["create_bucket:slot-a"]  # no delete_bucket, no delete_user
 
 
 def test_failure_before_the_bucket_step_never_touches_storage() -> None:
@@ -400,14 +404,14 @@ def test_failure_before_the_bucket_step_never_touches_storage() -> None:
     assert storage.calls == []
 
 
-def test_deprovision_revokes_the_login_and_deletes_the_named_bucket() -> None:
+def test_deprovision_deletes_the_named_bucket_then_revokes_the_login() -> None:
     db, host, dns = _providers()
     storage = FakeStorage()
     rec = InstanceRecord(
         slot_id="slot-z", db_provider="neon", db_ref="ref9", storage_bucket="slot-z"
     )
     deprovision_instance(rec, db, host, dns, storage=storage)  # type: ignore[arg-type]
-    assert storage.calls == ["delete_user:slot-z", "delete_bucket:slot-z"]
+    assert storage.calls == ["delete_bucket:slot-z", "delete_user:slot-z"]
     assert db.deleted == ["ref9"]
 
 
@@ -420,7 +424,8 @@ def test_deprovision_keeps_going_when_storage_teardown_fails(fail: str) -> None:
     )
     with pytest.raises(ProvisioningError):
         deprovision_instance(rec, db, host, dns, storage=storage)  # type: ignore[arg-type]
-    assert "delete_bucket:slot-z" in storage.calls  # a failed revoke still deletes files
+    # Either failure still attempts the other: files go, and the login is revoked.
+    assert storage.calls == ["delete_bucket:slot-z", "delete_user:slot-z"]
     assert db.deleted == ["ref9"]
 
 
@@ -442,6 +447,44 @@ def test_extra_env_may_not_touch_storage_keys(key: str) -> None:
         provision_blank_instance(cfg, _slot(), db, host, dns, storage=FakeStorage())  # type: ignore[arg-type]
     assert key in str(exc.value)
     assert db.calls == [] and host.calls == []  # refused before anything was created
+
+
+# ── the instance-facing key must be public ──────────────────────────────────────
+
+
+def _jwt(role: str) -> str:
+    import base64
+    import json
+
+    def seg(d: dict[str, str]) -> str:
+        return base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")
+
+    return f"{seg({'alg': 'HS256'})}.{seg({'role': role, 'iss': 'supabase'})}.sig"
+
+
+@pytest.mark.parametrize("key", ["sb_publishable_abc", _jwt("anon")])
+def test_public_keys_are_accepted(key: str) -> None:
+    check_public_key(key, _KEY)
+
+
+@pytest.mark.parametrize(
+    "key,why",
+    [
+        (_KEY, "is the service key"),
+        ("sb_secret_abc", "secret key"),
+        (_jwt("service_role"), "role 'service_role'"),
+        ("not-a-key", "role None"),
+        ("a.%%%.c", "role None"),
+    ],
+)
+def test_a_privileged_or_unknown_instance_key_is_refused(key: str, why: str) -> None:
+    with pytest.raises(ValueError, match=why):
+        check_public_key(key, _KEY)
+
+
+def test_the_provider_refuses_the_service_key_as_the_anon_key() -> None:
+    with pytest.raises(ValueError, match="service key"):
+        SupabaseStorageProvider(_URL, _KEY, _KEY)
 
 
 # ── env wiring ──────────────────────────────────────────────────────────────────
@@ -474,6 +517,17 @@ def test_no_storage_when_none_is_set(
     assert cfg is not None  # storage is optional: provisioning still works
     assert provisioning_env.build_storage(cfg) is None
     assert "local disk only" in caplog.text
+
+
+def test_a_bad_storage_config_disables_refill_not_the_app(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Checkout, claims and billing webhooks must stay up; only refill stops (503).
+    _set_storage(monkeypatch)
+    monkeypatch.setenv("STORAGE_SUPABASE_ANON_KEY", _KEY)  # the service key, by mistake
+    runner = provisioning_env.refill_runner_from_env(lambda: None, secret_store=None)  # type: ignore[arg-type]
+    assert runner is None
+    assert "refill disabled" in caplog.text
 
 
 @pytest.mark.parametrize("missing", sorted(_STORAGE_ENV))

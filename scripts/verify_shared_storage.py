@@ -155,9 +155,9 @@ def main() -> int:
         r = requests.get(f"{obj}/{b}/deliverables/c/y.txt", headers=hb, timeout=_T)
         check("B's file is untouched", r.ok and r.content == b"B-data", r)
     finally:
-        for slot in created:
-            provider.delete_instance_credentials(slot)
+        for slot in created:  # files first, then the login (as the reaper does)
             provider.delete_bucket(slot)
+            provider.delete_instance_credentials(slot)
         if created:
             r = requests.get(
                 f"{base}/storage/v1/bucket",

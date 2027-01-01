@@ -267,8 +267,8 @@ def deprovision_instance(
 ) -> None:
     """Delete every resource in ``rec`` (best-effort; reverse of create order).
 
-    With ``storage``, the instance's login is revoked and the bucket the record
-    names (``rec.storage_bucket``) is emptied and deleted. Only a named bucket is
+    With ``storage``, the bucket the record names (``rec.storage_bucket``) is
+    emptied and deleted, then the instance's login is revoked. Only a named bucket is
     touched: a partial from an attempt that failed before creating its bucket must
     never empty one that happens to share the slot's name.
 
@@ -289,13 +289,15 @@ def deprovision_instance(
         except ProvisioningError as exc:
             errors.append(exc)
     if storage is not None and rec.storage_bucket:
+        # The host service is gone by now, so nothing uploads during this. Files
+        # first, then the login: Supabase can refuse to delete a user that still
+        # owns storage objects. A failed bucket delete still revokes the login.
         try:
-            # Revoke first: the login must not outlive its files.
-            storage.delete_instance_credentials(rec.slot_id)
+            storage.delete_bucket(rec.storage_bucket)
         except ProvisioningError as exc:
             errors.append(exc)
         try:
-            storage.delete_bucket(rec.storage_bucket)
+            storage.delete_instance_credentials(rec.slot_id)
         except ProvisioningError as exc:
             errors.append(exc)
     if rec.db_ref:

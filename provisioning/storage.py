@@ -20,6 +20,9 @@ logged, and error text carries only the API's own response body.
 
 from __future__ import annotations
 
+import base64
+import binascii
+import json
 import logging
 import secrets
 import time
@@ -59,6 +62,38 @@ STORAGE_ENV_KEYS = frozenset(
 )
 
 
+def check_public_key(anon_key: str, service_key: str) -> None:
+    """Refuse an instance-facing key that is not the project's public key.
+
+    ``anon_key`` goes to every instance, so a privileged key pasted there by
+    mistake would hand every tenant the key to all buckets. Accept only a
+    publishable key (``sb_publishable_…``) or a legacy JWT whose role is ``anon``.
+
+    Raises:
+        ValueError: the key is the service key, a secret key, or not recognisably
+            public.
+    """
+    if anon_key == service_key:
+        raise ValueError("STORAGE_SUPABASE_ANON_KEY is the service key")
+    if anon_key.startswith("sb_publishable_"):
+        return
+    if anon_key.startswith("sb_secret_"):
+        raise ValueError("STORAGE_SUPABASE_ANON_KEY is a secret key, not the publishable one")
+    parts = anon_key.split(".")
+    role = None
+    if len(parts) == 3:
+        try:
+            claims = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+            role = claims.get("role") if isinstance(claims, dict) else None
+        except (binascii.Error, ValueError):
+            role = None
+    if role != "anon":
+        raise ValueError(
+            "STORAGE_SUPABASE_ANON_KEY must be the project's publishable key or its legacy "
+            f"anon key (got a key with role {role!r})"
+        )
+
+
 def bucket_for_slot(slot_id: str) -> str:
     """The instance's bucket name: its slot id (``slot-<hex>``, valid as a bucket id)."""
     return slot_id
@@ -96,7 +131,11 @@ class SupabaseStorageProvider:
             http_timeout: per-request timeout in seconds.
             session: injectable for tests.
             sleep: injectable for tests (bucket-delete retries).
+
+        Raises:
+            ValueError: ``anon_key`` is not a public key (see :func:`check_public_key`).
         """
+        check_public_key(anon_key, service_key)
         self.base_url = base_url.rstrip("/")
         self.anon_key = anon_key
         self._timeout = http_timeout
@@ -137,7 +176,13 @@ class SupabaseStorageProvider:
     # ── buckets ──────────────────────────────────────────────────────────────
 
     def create_bucket(self, name: str) -> None:
-        """Create a private bucket; one that already exists is fine (retried provision)."""
+        """Create a private bucket. One that already exists is an error, not adopted.
+
+        Every provision attempt has a fresh slot id, so an existing bucket belongs
+        to someone else (or an earlier attempt's leftovers). Adopting it would put
+        it in this attempt's record, and a later failure would then reap it, files
+        and all. The partial record names no bucket, so the reaper leaves it alone.
+        """
         action = f"create bucket {name}"
         resp = self._call(
             "POST",
@@ -146,8 +191,8 @@ class SupabaseStorageProvider:
             action,
             json={"id": name, "name": name, "public": False},
         )
-        if resp.ok or (resp.status_code in (400, 409) and "already exists" in resp.text.lower()):
-            logger.info("storage bucket ready name=%s", name)
+        if resp.ok:
+            logger.info("storage bucket created name=%s", name)
             return
         raise self._fail(ProvisioningStep.CREATE_BUCKET, action, resp)
 
@@ -215,11 +260,11 @@ class SupabaseStorageProvider:
     # ── the instance's scoped login ──────────────────────────────────────────
 
     def create_instance_credentials(self, slot_id: str, bucket: str) -> dict[str, str]:
-        """Create (or reset) the instance's Auth user and return its env vars.
+        """Create the instance's Auth user and return its env vars.
 
-        A fresh random password every call, so a retried provision that finds the
-        user already there resets it rather than failing; the returned env is the
-        only copy of the password.
+        An existing user for the slot is an error, not reset: like the bucket, it
+        can only come from something other than this attempt. The returned env is
+        the only copy of the password.
         """
         action = f"create storage user for {slot_id}"
         user_id = storage_user_id(slot_id)
@@ -239,18 +284,8 @@ class SupabaseStorageProvider:
             json={"id": user_id, **attrs},
         )
         if not resp.ok:
-            if resp.status_code not in (400, 409, 422) or not _already_exists(resp):
-                raise self._fail(ProvisioningStep.CREATE_STORAGE_USER, action, resp)
-            resp = self._call(
-                "PUT",
-                f"auth/v1/admin/users/{user_id}",
-                ProvisioningStep.CREATE_STORAGE_USER,
-                action,
-                json=attrs,
-            )
-            if not resp.ok:
-                raise self._fail(ProvisioningStep.CREATE_STORAGE_USER, action, resp)
-        logger.info("storage user ready slot=%s", slot_id)
+            raise self._fail(ProvisioningStep.CREATE_STORAGE_USER, action, resp)
+        logger.info("storage user created slot=%s", slot_id)
         return {
             "SUPABASE_URL": self.base_url,
             "SUPABASE_ANON_KEY": self.anon_key,
@@ -274,12 +309,6 @@ class SupabaseStorageProvider:
             logger.info("storage user deleted slot=%s", slot_id)
             return
         raise self._fail(ProvisioningStep.DELETE_STORAGE_USER, action, resp)
-
-
-def _already_exists(resp: requests.Response) -> bool:
-    """GoTrue's answers to creating a user whose id or email is taken."""
-    text = (resp.text or "").lower()
-    return any(s in text for s in ("already", "email_exists", "duplicate", "exists"))
 
 
 def _still_holds_objects(resp: requests.Response) -> bool:

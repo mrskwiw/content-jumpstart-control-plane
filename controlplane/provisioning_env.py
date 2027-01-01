@@ -159,7 +159,8 @@ def build_storage(cfg: PlatformConfig) -> StorageProvider | None:
 
     Unconfigured is allowed (instances then keep files on local disk, which a
     redeploy wipes), but it is logged so the gap stays visible. Some but not all
-    of the three settings raises ``ValueError``.
+    of the three settings, or an instance-facing key that is not public, raises
+    ``ValueError``.
     """
     values = (cfg.storage_supabase_url, cfg.storage_service_key, cfg.storage_anon_key)
     if all(values):
@@ -192,7 +193,14 @@ def refill_runner_from_env(
     if cfg is None:
         return None
     db, host, dns = build_providers(cfg)
-    storage = build_storage(cfg)
+    try:
+        storage = build_storage(cfg)
+    except ValueError as exc:
+        # Refill only: checkout, claims and billing webhooks must stay up. With no
+        # runner the refill endpoint answers 503 and no slot is provisioned, so a
+        # half-configured rollout can't produce slots with ephemeral files either.
+        logger.error("refill disabled: storage configuration error: %s", exc)
+        return None
     raw_capacity = (
         os.getenv("DB_ORG_CAPACITY")
         or os.getenv("SUPABASE_ORG_CAPACITY")
