@@ -190,6 +190,7 @@ def provision_blank_instance(
             rec.storage_bucket = bucket
             step = ProvisioningStep.CREATE_STORAGE_USER
             storage_env = storage.create_instance_credentials(slot.slot_id, bucket)
+            rec.storage_login_created = True
 
         # 2. Host service (generic pool env — no customer identity yet)
         step = ProvisioningStep.CREATE_SERVICE
@@ -268,9 +269,10 @@ def deprovision_instance(
     """Delete every resource in ``rec`` (best-effort; reverse of create order).
 
     With ``storage``, the bucket the record names (``rec.storage_bucket``) is
-    emptied and deleted, then the instance's login is revoked. Only a named bucket is
-    touched: a partial from an attempt that failed before creating its bucket must
-    never empty one that happens to share the slot's name.
+    emptied and deleted, then the login is revoked if the record says it was
+    created (``rec.storage_login_created``). Each is touched only on that evidence
+    of ownership: an attempt refused because the slot's bucket or login already
+    existed must never reap the one it refused.
 
     Used for cancellation/lifecycle and for reaping a failed provision's partial
     record. Every deletion is attempted even if an earlier one fails, so as much
@@ -288,14 +290,15 @@ def deprovision_instance(
             host.delete_service(rec.render_service_id)
         except ProvisioningError as exc:
             errors.append(exc)
+    # The host service is gone by now, so nothing uploads during this. Files first,
+    # then the login: Supabase can refuse to delete a user that still owns storage
+    # objects. A failed bucket delete still revokes the login.
     if storage is not None and rec.storage_bucket:
-        # The host service is gone by now, so nothing uploads during this. Files
-        # first, then the login: Supabase can refuse to delete a user that still
-        # owns storage objects. A failed bucket delete still revokes the login.
         try:
             storage.delete_bucket(rec.storage_bucket)
         except ProvisioningError as exc:
             errors.append(exc)
+    if storage is not None and rec.storage_login_created:
         try:
             storage.delete_instance_credentials(rec.slot_id)
         except ProvisioningError as exc:

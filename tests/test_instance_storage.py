@@ -338,7 +338,7 @@ def test_provision_creates_bucket_then_login_and_wires_the_env() -> None:
         _cfg(), _slot(), db, host, dns, storage=storage  # type: ignore[arg-type]
     )
     assert storage.calls == ["create_bucket:slot-a", "create_user:slot-a"]
-    assert rec.storage_bucket == "slot-a"
+    assert rec.storage_bucket == "slot-a" and rec.storage_login_created is True
     env = host.created_spec.env_vars  # type: ignore[union-attr]
     assert env["SUPABASE_STORAGE_EMAIL"] == "slot-a@x"
     assert env["DELIVERABLE_STORAGE_BUCKET"] == "slot-a"
@@ -365,13 +365,17 @@ def test_bucket_failure_keeps_the_db_in_the_partial_and_creates_no_service() -> 
     assert host.calls == []
 
 
-def test_login_failure_is_reaped_with_the_bucket() -> None:
+def test_a_refused_login_survives_the_rollback() -> None:
+    # The slot's login already existed, so this attempt never created it: reap the
+    # new bucket only, never the login it refused to adopt.
     db, host, dns = _providers()
     storage = FakeStorage("create_user:slot-a")
     with pytest.raises(ProvisioningError) as exc:
         provision_or_reap(_cfg(), _slot(), db, host, dns, storage=storage)  # type: ignore[arg-type]
     assert exc.value.step is ProvisioningStep.CREATE_STORAGE_USER
-    assert storage.calls[-2:] == ["delete_bucket:slot-a", "delete_user:slot-a"]
+    assert exc.value.partial is not None
+    assert exc.value.partial.storage_login_created is False
+    assert storage.calls == ["create_bucket:slot-a", "create_user:slot-a", "delete_bucket:slot-a"]
     assert host.calls == []
 
 
@@ -408,7 +412,11 @@ def test_deprovision_deletes_the_named_bucket_then_revokes_the_login() -> None:
     db, host, dns = _providers()
     storage = FakeStorage()
     rec = InstanceRecord(
-        slot_id="slot-z", db_provider="neon", db_ref="ref9", storage_bucket="slot-z"
+        slot_id="slot-z",
+        db_provider="neon",
+        db_ref="ref9",
+        storage_bucket="slot-z",
+        storage_login_created=True,
     )
     deprovision_instance(rec, db, host, dns, storage=storage)  # type: ignore[arg-type]
     assert storage.calls == ["delete_bucket:slot-z", "delete_user:slot-z"]
@@ -420,7 +428,11 @@ def test_deprovision_keeps_going_when_storage_teardown_fails(fail: str) -> None:
     db, host, dns = _providers()
     storage = FakeStorage(fail)
     rec = InstanceRecord(
-        slot_id="slot-z", db_provider="neon", db_ref="ref9", storage_bucket="slot-z"
+        slot_id="slot-z",
+        db_provider="neon",
+        db_ref="ref9",
+        storage_bucket="slot-z",
+        storage_login_created=True,
     )
     with pytest.raises(ProvisioningError):
         deprovision_instance(rec, db, host, dns, storage=storage)  # type: ignore[arg-type]
@@ -429,12 +441,33 @@ def test_deprovision_keeps_going_when_storage_teardown_fails(fail: str) -> None:
     assert db.deleted == ["ref9"]
 
 
-def test_registry_rebuilt_record_names_the_slots_bucket() -> None:
+def test_a_provisioned_registry_row_owns_its_bucket_and_login() -> None:
+    from controlplane.lifecycle import _record_from_instance
+    from controlplane.models import Instance
+
+    inst = Instance(
+        id="slot-q",
+        db_provider="neon",
+        subdomain_fqdn="slot-q.example.com",
+        render_service_id="srv-1",  # set by record_provisioned, past the storage steps
+    )
+    rec = _record_from_instance(inst)
+    assert rec.storage_bucket == "slot-q" and rec.storage_login_created is True
+
+
+def test_a_failed_registry_row_never_reaps_storage() -> None:
+    # e.g. refused because the slot's bucket already existed: a later lifecycle
+    # cleanup of that FAILED row must not empty the bucket it refused to adopt.
     from controlplane.lifecycle import _record_from_instance
     from controlplane.models import Instance
 
     inst = Instance(id="slot-q", db_provider="neon", subdomain_fqdn="slot-q.example.com")
-    assert _record_from_instance(inst).storage_bucket == "slot-q"
+    rec = _record_from_instance(inst)
+    assert rec.storage_bucket is None and rec.storage_login_created is False
+    db, host, dns = _providers()
+    storage = FakeStorage()
+    deprovision_instance(rec, db, host, dns, storage=storage)  # type: ignore[arg-type]
+    assert storage.calls == []
 
 
 @pytest.mark.parametrize(

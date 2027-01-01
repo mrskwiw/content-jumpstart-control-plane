@@ -55,13 +55,15 @@ def main() -> int:
         if not ok:
             failures.append(label)
 
-    created: list[str] = []
+    buckets: list[str] = []
+    logins: list[str] = []
     try:
         envs = {}
         for slot in (a, b):
             provider.create_bucket(slot)
-            created.append(slot)
+            buckets.append(slot)
             envs[slot] = provider.create_instance_credentials(slot, slot)
+            logins.append(slot)
         check(
             "instances get no service key",
             all("SUPABASE_SERVICE_KEY" not in e for e in envs.values()),
@@ -155,13 +157,26 @@ def main() -> int:
         r = requests.get(f"{obj}/{b}/deliverables/c/y.txt", headers=hb, timeout=_T)
         check("B's file is untouched", r.ok and r.content == b"B-data", r)
     finally:
-        for slot in created:  # files first, then the login (as the reaper does)
-            provider.delete_bucket(slot)
-            provider.delete_instance_credentials(slot)
-        if created:
+        # Every owned resource gets its cleanup even if another's fails; files
+        # first, then the login (as the reaper does).
+        leftovers: list[str] = []
+        for slot in buckets:
+            try:
+                provider.delete_bucket(slot)
+            except Exception as exc:  # noqa: BLE001 - report, keep cleaning
+                leftovers.append(f"bucket {slot}: {exc}")
+        for slot in logins:
+            try:
+                provider.delete_instance_credentials(slot)
+            except Exception as exc:  # noqa: BLE001 - report, keep cleaning
+                leftovers.append(f"login {slot}: {exc}")
+        for item in leftovers:
+            print(f"LEFT BEHIND  {item}")
+        if buckets:
+            key = os.environ["STORAGE_SUPABASE_SERVICE_KEY"]
             r = requests.get(
                 f"{base}/storage/v1/bucket",
-                headers={"apikey": provider_key(), "Authorization": f"Bearer {provider_key()}"},
+                headers={"apikey": key, "Authorization": f"Bearer {key}"},
                 timeout=_T,
             )
             left = (
@@ -169,13 +184,9 @@ def main() -> int:
                 if r.ok
                 else ["?"]
             )
-            check("teardown removed both buckets (objects included)", left == [], r)
+            check("teardown removed every bucket and login", left == [] and not leftovers, r)
     print(f"\n{'OK' if not failures else f'{len(failures)} FAILED'}")
     return 1 if failures else 0
-
-
-def provider_key() -> str:
-    return os.environ["STORAGE_SUPABASE_SERVICE_KEY"]
 
 
 if __name__ == "__main__":

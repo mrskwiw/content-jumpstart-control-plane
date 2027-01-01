@@ -32,9 +32,14 @@ def _record_from_instance(inst: Instance) -> InstanceRecord:
         render_service_url=inst.render_service_url,
         subdomain_fqdn=inst.subdomain_fqdn,
         dns_record_id=inst.dns_record_id,
-        # The registry stores no bucket; it is named after the slot (and deleting a
-        # missing one is a no-op, so a slot provisioned without storage is fine).
-        storage_bucket=bucket_for_slot(inst.id),
+        # The registry stores no bucket or login; both are named after the slot.
+        # They are this slot's own only if provisioning completed, which is what
+        # render_service_id records (record_provisioned sets it, past the storage
+        # steps). A FAILED row, e.g. one refused because the slot's bucket already
+        # existed, must never reap that bucket. Deleting a missing one is a no-op,
+        # so a slot provisioned without storage is fine.
+        storage_bucket=bucket_for_slot(inst.id) if inst.render_service_id else None,
+        storage_login_created=bool(inst.render_service_id),
         cert_status=CertStatus.ISSUED,
     )
 
