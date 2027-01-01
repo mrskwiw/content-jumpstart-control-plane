@@ -1,0 +1,39 @@
+# Keeps the shared storage project (content-jumpstart-storage, free tier) from
+# auto-pausing after 7 days of inactivity. A paused project fails every tenant's
+# deliverable and media downloads at once. Every 3 days this calls
+# public.keepalive() (provisioning/shared_storage_setup.sql), a function that
+# returns 1 and that only the anon role may execute, using the publishable key.
+# No secret key is involved.
+#
+# This repo is public: GitHub disables scheduled workflows after 60 days with no
+# repository activity. If the project pauses anyway, check that this workflow is
+# still enabled (Actions tab), then restore the project in the Supabase dashboard.
+name: Storage keep-alive
+
+on:
+  schedule:
+    - cron: "41 9 */3 * *" # 09:41 UTC every 3rd day
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Call the keep-alive function
+        env:
+          STORAGE_URL: https://fvxoqhmztncgxgyhjncq.supabase.co
+          PUBLISHABLE_KEY: ${{ secrets.STORAGE_KEEPALIVE_PUBLISHABLE_KEY }}
+        run: |
+          if [ -z "$PUBLISHABLE_KEY" ]; then
+            echo "::error::STORAGE_KEEPALIVE_PUBLISHABLE_KEY secret is not set"
+            exit 1
+          fi
+          body=$(curl -sS --fail-with-body --max-time 30 -X POST \
+            "$STORAGE_URL/rest/v1/rpc/keepalive" \
+            -H "apikey: $PUBLISHABLE_KEY" -H "Content-Type: application/json" -d '{}')
+          echo "keepalive() returned: $body"
+          [ "$body" = "1" ] || { echo "::error::unexpected response"; exit 1; }

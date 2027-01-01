@@ -51,7 +51,13 @@ credential reaches one tenant's files, and deleting that login revokes it.
   `SUPABASE_STORAGE_EMAIL`, `SUPABASE_STORAGE_PASSWORD`,
   `DELIVERABLE_STORAGE_BUCKET`, `MEDIA_STORAGE_BUCKET`.
 - One-time project setup: apply `provisioning/shared_storage_setup.sql` (the
-  policies) and turn public sign-ups off (auth `disable_signup: true`).
+  policies and the `keepalive()` function) and turn public sign-ups off (auth
+  `disable_signup: true`).
+- Keep-alive: the project is on the free plan, which pauses after about a week idle.
+  `.github/workflows/storage-keepalive.yml` calls `keepalive()` every 3 days with the
+  publishable key (repo secret `STORAGE_KEEPALIVE_PUBLISHABLE_KEY`). The repo is public,
+  so GitHub disables the schedule after 60 days without repo activity; a paid plan
+  removes the need for it.
 - After changing either of those, or `provisioning/storage.py`, run
   `python scripts/verify_shared_storage.py` with the three control-plane vars
   set. It provisions two throwaway instances, proves that neither can reach the

@@ -28,3 +28,12 @@ create policy instance_bucket_update on storage.objects for update to authentica
 
 create policy instance_bucket_delete on storage.objects for delete to authenticated
   using (bucket_id = (auth.jwt() -> 'app_metadata' ->> 'storage_bucket'));
+
+-- Keep-alive target (2027-01-01). A free project pauses after about a week without
+-- activity, and then every tenant's downloads fail. .github/workflows/storage-keepalive.yml
+-- calls this every 3 days with the publishable key. It returns 1 and touches no data;
+-- only anon may execute it.
+create or replace function public.keepalive() returns integer
+  language sql stable security invoker set search_path = '' as $$ select 1 $$;
+revoke all on function public.keepalive() from public;
+grant execute on function public.keepalive() to anon;
