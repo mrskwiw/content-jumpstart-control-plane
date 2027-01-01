@@ -107,10 +107,10 @@ def refill_pool(
             # A failed checkpoint write (wrapped into this error) leaves the session
             # needing a rollback; committed claims are unaffected.
             registry.session.rollback()
-            if exc.partial is not None:
-                # Whatever the immediate reap could not delete stays on the row.
-                registry.record_storage_ownership(inst.id, exc.partial)
-            registry.mark_failed(inst.id, str(exc))
+            # Whatever the immediate reap could not delete stays on the row, in the
+            # same commit as FAILED. (A registry outage outlasting this handler still
+            # leaves the row PROVISIONING: abandoned-row reconciliation is TODO.)
+            registry.mark_failed(inst.id, str(exc), storage_record=exc.partial)
             registry.record_event(
                 "provision_failed", instance_id=inst.id, detail={"step": exc.step.value}
             )

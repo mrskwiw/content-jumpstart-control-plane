@@ -167,8 +167,15 @@ class RegistryService:
         self.session.commit()
         return inst
 
-    def mark_failed(self, instance_id: str, reason: str) -> Instance:
+    def mark_failed(
+        self, instance_id: str, reason: str, *, storage_record: InstanceRecord | None = None
+    ) -> Instance:
+        """Mark a slot FAILED; with ``storage_record``, save its remaining storage
+        claims in the same commit, so the two can't be split by a failed write."""
         inst = self.get_instance(instance_id)
+        if storage_record is not None:
+            inst.storage_bucket = storage_record.storage_bucket
+            inst.storage_login_created = storage_record.storage_login_created
         inst.error_message = reason
         self._transition(inst, InstanceState.FAILED)
         self.session.commit()
