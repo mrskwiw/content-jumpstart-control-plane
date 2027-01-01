@@ -33,6 +33,8 @@ class ProvisioningStep(str, Enum):
     DELETE_DNS = "delete_dns"
     CREATE_BUCKET = "create_bucket"
     DELETE_BUCKET = "delete_bucket"
+    CREATE_STORAGE_USER = "create_storage_user"
+    DELETE_STORAGE_USER = "delete_storage_user"
 
 
 class ProvisioningError(Exception):

@@ -31,8 +31,31 @@ provisioning/
   config.py      PlatformConfig, SlotSpec, ServiceSpec
   types.py       DbProject, HostService, DnsRecord, DomainStatus, InstanceRecord, CertStatus
   errors.py      ProvisioningError(+ partial state), ProvisioningTimeout, ProvisioningStep
-  interfaces.py  DatabaseProvider, HostProvider, DnsProvider  (typing.Protocol)
+  interfaces.py  DatabaseProvider, HostProvider, DnsProvider, StorageProvider  (typing.Protocol)
+  storage.py     SupabaseStorageProvider: per-instance bucket + scoped login
 ```
+
+## Shared file storage (instance BUGS #344)
+
+New instances keep deliverables and media in **one shared Supabase project**
+(`content-jumpstart-storage`). Each instance gets a private bucket named after
+its slot, plus its own Supabase Auth login whose `app_metadata` names that bucket.
+Storage policies confine each login to its own bucket. **The project's service
+key stays in the control plane; instances never receive it.** A leaked instance
+credential reaches one tenant's files, and deleting that login revokes it.
+
+- Control-plane env: `STORAGE_SUPABASE_URL`, `STORAGE_SUPABASE_SERVICE_KEY`,
+  `STORAGE_SUPABASE_ANON_KEY`. Set all three or none. With none set, instances
+  keep files on local disk, which a redeploy wipes.
+- Instance env (set at provisioning): `SUPABASE_URL`, `SUPABASE_ANON_KEY`,
+  `SUPABASE_STORAGE_EMAIL`, `SUPABASE_STORAGE_PASSWORD`,
+  `DELIVERABLE_STORAGE_BUCKET`, `MEDIA_STORAGE_BUCKET`.
+- One-time project setup: apply `provisioning/shared_storage_setup.sql` (the
+  policies) and turn public sign-ups off (auth `disable_signup: true`).
+- After changing either of those, or `provisioning/storage.py`, run
+  `python scripts/verify_shared_storage.py` with the three control-plane vars
+  set. It provisions two throwaway instances, proves that neither can reach the
+  other's files, and tears both down.
 
 ## Dev
 

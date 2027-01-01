@@ -52,18 +52,30 @@ class DatabaseProvider(Protocol):
 
 @runtime_checkable
 class StorageProvider(Protocol):
-    """Per-instance private file storage (deliverables, media) in a shared project."""
+    """Per-instance private file storage (deliverables, media) in a shared project.
+
+    Each instance gets its own bucket and its own scoped credential; it never
+    receives a credential that reaches other instances' buckets.
+    """
+
+    def env_keys(self) -> frozenset[str]:
+        """Every env key the provider owns on an instance (extra_env may not set them)."""
+        ...
 
     def create_bucket(self, name: str) -> None:
         """Create a private bucket (idempotent: an existing one is fine)."""
         ...
 
     def delete_bucket(self, name: str) -> None:
-        """Empty and delete a bucket (idempotent: a missing one is fine)."""
+        """Delete a bucket and its objects (idempotent: a missing one is fine)."""
         ...
 
-    def instance_env(self, slot_id: str) -> dict[str, str]:
-        """Env vars that point an instance at its own bucket (contains a secret)."""
+    def create_instance_credentials(self, slot_id: str, bucket: str) -> dict[str, str]:
+        """Create the instance's scoped credential; return its env vars (secret)."""
+        ...
+
+    def delete_instance_credentials(self, slot_id: str) -> None:
+        """Revoke the instance's credential (idempotent: a missing one is fine)."""
         ...
 
 

@@ -37,5 +37,7 @@ services:
       # Supabase project (instance BUGS #344). Unset -> instances keep files on local disk.
       - key: STORAGE_SUPABASE_URL           # https://<ref>.supabase.co
         sync: false
-      - key: STORAGE_SUPABASE_SERVICE_KEY   # that project's service_role key — secret
+      - key: STORAGE_SUPABASE_SERVICE_KEY   # that project's service_role key — secret, stays here
+        sync: false
+      - key: STORAGE_SUPABASE_ANON_KEY      # its public anon/publishable key, given to instances
         sync: false

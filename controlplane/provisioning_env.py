@@ -141,6 +141,7 @@ def platform_config_from_env() -> PlatformConfig | None:
         # Shared file storage: each instance gets its own private bucket there.
         storage_supabase_url=os.getenv("STORAGE_SUPABASE_URL", "").strip(),
         storage_service_key=os.getenv("STORAGE_SUPABASE_SERVICE_KEY", "").strip(),
+        storage_anon_key=os.getenv("STORAGE_SUPABASE_ANON_KEY", "").strip(),
         schema_sql=_schema_sql(),
     )
 
@@ -157,19 +158,21 @@ def build_storage(cfg: PlatformConfig) -> StorageProvider | None:
     """The shared file-storage provider, or ``None`` when it isn't configured.
 
     Unconfigured is allowed (instances then keep files on local disk, which a
-    redeploy wipes), but it is logged so the gap stays visible. Exactly one of the
-    two settings raises ``ValueError``.
+    redeploy wipes), but it is logged so the gap stays visible. Some but not all
+    of the three settings raises ``ValueError``.
     """
-    if cfg.storage_supabase_url and cfg.storage_service_key:
-        return SupabaseStorageProvider(cfg.storage_supabase_url, cfg.storage_service_key)
-    if cfg.storage_supabase_url or cfg.storage_service_key:
+    values = (cfg.storage_supabase_url, cfg.storage_service_key, cfg.storage_anon_key)
+    if all(values):
+        return SupabaseStorageProvider(*values)
+    if any(values):
         # Half a rollout: refusing beats silently provisioning slots whose files a
         # redeploy wipes (fixing the env later only helps slots made after it).
         raise ValueError(
-            "STORAGE_SUPABASE_URL and STORAGE_SUPABASE_SERVICE_KEY must be set together"
+            "STORAGE_SUPABASE_URL, STORAGE_SUPABASE_SERVICE_KEY and "
+            "STORAGE_SUPABASE_ANON_KEY must be set together"
         )
     logger.warning(
-        "STORAGE_SUPABASE_URL / STORAGE_SUPABASE_SERVICE_KEY not set: new instances "
+        "STORAGE_SUPABASE_* not set: new instances "
         "keep deliverable files on local disk only, which a redeploy wipes"
     )
     return None

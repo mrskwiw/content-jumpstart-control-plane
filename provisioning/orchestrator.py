@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import secrets
+from collections.abc import Mapping
 
 from cryptography.fernet import Fernet
 
@@ -53,7 +54,7 @@ def _pool_env(
     cfg: PlatformConfig,
     slot: SlotSpec,
     database_url: str,
-    storage: StorageProvider | None = None,
+    storage_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Generic warm-pool env — NO customer identity (admin is seeded at claim).
 
@@ -94,12 +95,10 @@ def _pool_env(
         "ENFORCE_RESOURCE_OWNERSHIP": "false",
     }
     env.update(cfg.extra_env)
-    if storage is not None:
-        # The instance's own private bucket (deliverables survive redeploys, #344).
-        # Applied last and never overridable: a platform-wide bucket override would
-        # point every slot at one bucket, and one tenant's workspace wipe would then
-        # delete the others' deliverables.
-        env.update(_storage_env(cfg, slot, storage))
+    if storage_env:
+        # The instance's own bucket and login (deliverables survive redeploys, #344).
+        # Applied last; extra_env was already refused from touching these keys.
+        env.update(storage_env)
     return env
 
 
@@ -107,7 +106,7 @@ def _service_spec(
     cfg: PlatformConfig,
     slot: SlotSpec,
     database_url: str,
-    storage: StorageProvider | None = None,
+    storage_env: Mapping[str, str] | None = None,
 ) -> ServiceSpec:
     return ServiceSpec(
         name=slot.slot_id,
@@ -117,20 +116,23 @@ def _service_spec(
         region=cfg.render_region,
         dockerfile_path=cfg.render_dockerfile_path,
         health_check_path=cfg.render_health_check_path,
-        env_vars=_pool_env(cfg, slot, database_url, storage),
+        env_vars=_pool_env(cfg, slot, database_url, storage_env),
     )
 
 
-def _storage_env(cfg: PlatformConfig, slot: SlotSpec, storage: StorageProvider) -> dict[str, str]:
-    """The slot's storage env, refusing a platform ``extra_env`` that would override it."""
-    storage_env = storage.instance_env(slot.slot_id)
-    clash = sorted(set(cfg.extra_env) & set(storage_env))
+def _refuse_storage_overrides(cfg: PlatformConfig, storage: StorageProvider) -> None:
+    """Refuse a platform ``extra_env`` that would override an instance's storage keys.
+
+    A platform-wide bucket override would point every slot at one bucket (one
+    tenant's workspace wipe would then delete the others' files), and a platform
+    ``SUPABASE_SERVICE_KEY`` would hand every instance the key to all buckets.
+    """
+    clash = sorted(set(cfg.extra_env) & storage.env_keys())
     if clash:
         raise ProvisioningError(
             ProvisioningStep.CREATE_BUCKET,
             f"extra_env may not set the per-instance storage keys: {', '.join(clash)}",
         )
-    return storage_env
 
 
 def provision_blank_instance(
@@ -148,7 +150,7 @@ def provision_blank_instance(
     host service so the instance's first export already has somewhere to go.
     """
     if storage is not None:
-        _storage_env(cfg, slot, storage)  # refuse a bad config before creating anything
+        _refuse_storage_overrides(cfg, storage)  # before creating anything
     rec = InstanceRecord(slot_id=slot.slot_id, db_provider=provider_slug(db))
     db_password = secrets.token_urlsafe(_DB_PASSWORD_BYTES)
     step = ProvisioningStep.CREATE_DB
@@ -179,15 +181,21 @@ def provision_blank_instance(
         step = ProvisioningStep.CONNECTION_STRING
         rec.db_connection_string = db.connection_string(project.ref, db_password)
 
-        # 1b. File storage: the instance's own private bucket
+        # 1b. File storage: the instance's own private bucket and scoped login
+        storage_env: dict[str, str] | None = None
         if storage is not None:
             step = ProvisioningStep.CREATE_BUCKET
-            storage.create_bucket(bucket_for_slot(slot.slot_id))
-            rec.storage_bucket = bucket_for_slot(slot.slot_id)
+            bucket = bucket_for_slot(slot.slot_id)
+            storage.create_bucket(bucket)
+            rec.storage_bucket = bucket
+            step = ProvisioningStep.CREATE_STORAGE_USER
+            storage_env = storage.create_instance_credentials(slot.slot_id, bucket)
 
         # 2. Host service (generic pool env — no customer identity yet)
         step = ProvisioningStep.CREATE_SERVICE
-        service = host.create_service(_service_spec(cfg, slot, rec.db_connection_string, storage))
+        service = host.create_service(
+            _service_spec(cfg, slot, rec.db_connection_string, storage_env)
+        )
         rec.render_service_id = service.service_id
         rec.render_service_url = service.url
 
@@ -259,10 +267,10 @@ def deprovision_instance(
 ) -> None:
     """Delete every resource in ``rec`` (best-effort; reverse of create order).
 
-    With ``storage``, the bucket the record names (``rec.storage_bucket``) is emptied
-    and deleted too. Only a named bucket is touched: a partial from an attempt that
-    failed before creating its bucket must never empty one that happens to share
-    the slot's name.
+    With ``storage``, the instance's login is revoked and the bucket the record
+    names (``rec.storage_bucket``) is emptied and deleted. Only a named bucket is
+    touched: a partial from an attempt that failed before creating its bucket must
+    never empty one that happens to share the slot's name.
 
     Used for cancellation/lifecycle and for reaping a failed provision's partial
     record. Every deletion is attempted even if an earlier one fails, so as much
@@ -281,6 +289,11 @@ def deprovision_instance(
         except ProvisioningError as exc:
             errors.append(exc)
     if storage is not None and rec.storage_bucket:
+        try:
+            # Revoke first: the login must not outlive its files.
+            storage.delete_instance_credentials(rec.slot_id)
+        except ProvisioningError as exc:
+            errors.append(exc)
         try:
             storage.delete_bucket(rec.storage_bucket)
         except ProvisioningError as exc:
