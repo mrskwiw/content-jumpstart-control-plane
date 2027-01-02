@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from controlplane.models import Organization, Plan
+from controlplane.models import Organization, OrgStatus, Plan
 from controlplane.registry import RegistryService
 
 # $1 per credit for one-time top-ups (D-BILL: top-ups $1/credit, never expire).
@@ -175,6 +175,9 @@ class CheckoutService:
             sizes = ", ".join(f"{n:,}" for n in TOPUP_AMOUNTS)
             raise CheckoutError(f"top-ups come in {sizes} credits")
         org = self._org(organization_id)
+        # Credits are sold only on top of a live subscription (owner rule, BUGS #373).
+        if not org.stripe_subscription_id or org.status != OrgStatus.ACTIVE.value:
+            raise CheckoutError("credits can only be bought with an active subscription")
         success_url, cancel_url = self._return_urls(org)
         return self._gateway.payment_session(
             customer_id=self._customer(org),

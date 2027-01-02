@@ -12,7 +12,7 @@ from sqlalchemy.pool import StaticPool
 
 from controlplane.db import create_all
 from controlplane.main import app, configure
-from controlplane.models import Plan
+from controlplane.models import OrgStatus, Plan
 from controlplane.plans import seed_plans
 from controlplane.registry import RegistryService
 
@@ -55,7 +55,9 @@ def token_and_client():
             name="Acme", billing_email="a@acme.com", stripe_customer_id="cus_1"
         )
         # Give the org a live subscription so change-plan works.
-        reg.set_organization_billing(org.id, stripe_subscription_id="sub_1")
+        reg.set_organization_billing(
+            org.id, stripe_subscription_id="sub_1", status=OrgStatus.ACTIVE
+        )
         token = reg.issue_control_plane_token(org.id)
     configure(
         app,
