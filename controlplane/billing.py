@@ -255,6 +255,9 @@ class BillingService:
                 # Stripe's redelivery can grant once the org is linked.
                 raise BillingRetryError(f"invoice {invoice.get('id')}: org not known yet")
             return {"status": "no_org", "customer": customer_id}
+        # Held until the allowance is recorded, so two invoices at once can't both
+        # see "nothing granted yet" and mint the same tier twice.
+        org = self._registry.lock_organization(org.id)
         lines = (invoice.get("lines") or {}).get("data")
         if lines is not None:
             # Grant for the plan this invoice bills. It can arrive before
@@ -309,14 +312,15 @@ class BillingService:
             }
             for inst in instances
         ]
+        # Record what was granted so the next create/update can be compared against
+        # it. plan_id alone can't serve: it is already the NEW tier by now. This comes
+        # before the audit event, whose commit would release the lock.
+        self._registry.record_allowance_granted(org.id, plan.id, self._now())
         self._registry.record_event(
             "billing.allowance_granted",
             organization_id=org.id,
             detail={"amount": plan.monthly_credit_allowance, "instances": len(granted)},
         )
-        # Record what was granted so the next create/update can be compared against
-        # it. plan_id alone can't serve: it is already the NEW tier by now.
-        self._registry.record_allowance_granted(org.id, plan.id, self._now())
         return {
             "status": "granted",
             "org": org.id,
@@ -438,10 +442,13 @@ class BillingService:
             raise BillingRetryError(f"org {org.id}: subscriptions not readable") from exc
         if listed is None:
             listed = [snapshot]
-        elif not listed and org.stripe_subscription_id:
-            # Deleted in Stripe, taking the subscription with it. The snapshot may be
-            # older than that, so it must not restore access.
-            listed = [{"id": org.stripe_subscription_id, "status": "canceled"}]
+        elif not listed and (
+            org.stripe_subscription_id or str(snapshot.get("status")) in _INSTANCE_STATE_FOR
+        ):
+            # Deleted in Stripe, taking the subscription with it. The snapshot only
+            # proves there was one; it may be older, so it must not restore access.
+            sub_id = org.stripe_subscription_id or snapshot.get("id")
+            listed = [{"id": sub_id, "status": "canceled"}]
         sub = _deciding_subscription(listed)
         if sub is None:
             return {"status": "no_change", "org": org.id}

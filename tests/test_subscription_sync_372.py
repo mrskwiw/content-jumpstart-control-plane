@@ -274,11 +274,30 @@ def test_a_late_active_event_cannot_revive_a_deleted_customer(
     assert _org(registry, org).status == "past_due"
 
 
-@pytest.mark.parametrize("status", ["active", "incomplete"])
-def test_a_deleted_customer_who_never_subscribed_keeps_the_trial(
-    deliver, stripe, workspace, org, status
+def test_a_deletion_after_a_half_saved_activation_still_expires(
+    deliver, stripe, workspace, org, registry, monkeypatch
 ):
-    assert deliver("evt_1", "updated", status)["status"] == "no_change"
+    # The workspace was activated but the registry write failed, so no subscription
+    # is on record; then the customer was deleted before Stripe redelivered.
+    stripe.now("active")
+    with monkeypatch.context() as m:
+
+        def fail(*a: Any, **k: Any) -> Any:
+            raise OSError("registry write failed")
+
+        m.setattr(registry, "set_organization_billing", fail)
+        with pytest.raises(OSError):
+            deliver("evt_1", "created", "active")
+    registry.session.rollback()
+    assert _config(workspace)["account_state"] == "active"
+    stripe.subs.clear()
+    deliver("evt_1", "created", "active")  # the redelivery
+    assert _config(workspace)["account_state"] == "expired"
+    assert _org(registry, org).status == "past_due"
+
+
+def test_a_deleted_customer_who_never_subscribed_keeps_the_trial(deliver, stripe, workspace, org):
+    assert deliver("evt_1", "updated", "incomplete")["status"] == "no_change"
     cfg = _config(workspace)
     assert cfg["account_state"] == "trial" and cfg["trial_ends_at"] == TRIAL_END
 
@@ -364,6 +383,48 @@ def test_the_org_is_locked_before_stripe_is_read(deliver, stripe, org, registry,
     stripe.now("active")
     deliver("evt_1", "created", "active")
     assert calls == ["lock", "read"]
+
+
+def test_the_allowance_is_decided_and_saved_under_one_lock(stripe, org, registry, monkeypatch):
+    """Two same-tier invoices at once must not both see "nothing granted yet"."""
+    calls: list[str] = []
+    for name in ("lock_organization", "record_allowance_granted", "record_event"):
+        real = getattr(registry, name)
+
+        def spy(*a: Any, _name: str = name, _real: Any = real, **k: Any) -> Any:
+            calls.append(_name)
+            return _real(*a, **k)
+
+        monkeypatch.setattr(registry, name, spy)
+
+    def grant(*a: Any, **k: Any) -> str:
+        calls.append("grant")
+        return "lot"
+
+    line = {"amount": 50000, "price": {"id": "price_starter"}}
+    stripe.event = {
+        "id": "evt_1",
+        "type": "invoice.paid",
+        "data": {
+            "object": {
+                "id": "in_1",
+                "customer": "cus_1",
+                "billing_reason": "subscription_create",
+                "lines": {"data": [line]},
+            }
+        },
+    }
+    svc = BillingService(
+        registry=registry, stripe=stripe, grant_credits=grant, sync_instance=lambda i, v: None
+    )
+    assert svc.handle_webhook(b"", "")["status"] == "granted"
+    # record_event commits, which releases the lock: the decision is saved first.
+    assert calls == [
+        "lock_organization",
+        "grant",
+        "record_allowance_granted",
+        "record_event",
+    ]
 
 
 def test_the_gateway_lists_every_subscription_as_plain_data(monkeypatch):
