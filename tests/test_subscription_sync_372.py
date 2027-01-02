@@ -202,7 +202,9 @@ def test_deleting_an_old_subscription_leaves_the_current_one_alone(bill, workspa
 
 def test_a_failed_workspace_write_is_retried_not_recorded(registry, org):
     class Down:
-        def apply_billing_state(self, values: dict[str, str], *, as_of: datetime) -> bool:
+        def apply_billing_state(
+            self, values: dict[str, str], *, as_of: datetime, event_id: str
+        ) -> str:
             raise OSError("instance DB unreachable")
 
     stripe = _Stripe()
@@ -230,9 +232,114 @@ def test_a_deprovisioned_workspace_is_skipped(bill, workspace, org, registry):
 def test_billing_state_is_written_together_behind_a_watermark(workspace):
     writer = InstanceWriter("sqlite://", engine=workspace)
     t1, t2 = datetime(2027, 1, 1, tzinfo=UTC), datetime(2027, 1, 2, tzinfo=UTC)
-    assert writer.apply_billing_state({"account_state": "active", "plan_id": "agency"}, as_of=t2)
-    assert not writer.apply_billing_state({"account_state": "past_due"}, as_of=t1)  # older
-    assert not writer.apply_billing_state({"account_state": "past_due"}, as_of=t2)  # same instant
+    first = {"account_state": "active", "plan_id": "agency"}
+    assert writer.apply_billing_state(first, as_of=t2, event_id="evt_a") == "applied"
+    older = {"account_state": "past_due"}
+    assert writer.apply_billing_state(older, as_of=t1, event_id="evt_b") == "stale"
+    # The same event again (a retry): it already took, so the caller may finish its work.
+    assert writer.apply_billing_state(first, as_of=t2, event_id="evt_a") == "replayed"
     cfg = _config(workspace)
     assert cfg["account_state"] == "active" and cfg["plan_id"] == "agency"
-    assert cfg["billing_synced_at"] == t2.isoformat()
+    # A different event in the same second is a real change, not a replay.
+    cancel = {"account_state": "expired"}
+    assert writer.apply_billing_state(cancel, as_of=t2, event_id="evt_c") == "applied"
+    assert _config(workspace)["account_state"] == "expired"
+
+
+# ── Codex round 1 on #372 ────────────────────────────────────────────────────────
+
+
+def test_a_retry_after_the_registry_failed_still_updates_the_registry(
+    registry, workspace, org, monkeypatch
+):
+    stripe = _Stripe()
+    writer = InstanceWriter("sqlite://", engine=workspace)
+    svc = BillingService(
+        registry=registry,
+        stripe=stripe,
+        grant_credits=_Grant(),
+        sync_instance=instance_sync_for(lambda inst: writer),
+    )
+    stripe.event = _sub_event("evt_up", "customer.subscription.created", "active", created=100)
+    real = registry.set_organization_billing
+
+    def fail_once(*a: Any, **k: Any) -> Any:
+        monkeypatch.setattr(registry, "set_organization_billing", real)
+        raise OSError("registry write failed")
+
+    monkeypatch.setattr(registry, "set_organization_billing", fail_once)
+    with pytest.raises(OSError):
+        svc.handle_webhook(b"", "")
+    assert _config(workspace)["account_state"] == "active"  # the workspace took it
+
+    result = svc.handle_webhook(b"", "")  # Stripe's redelivery
+    assert result["status"] == "subscription_synced"
+    o = registry.session.get(Organization, org)
+    assert o.plan_id == "agency" and o.stripe_subscription_id == "sub_1"
+
+
+def test_a_replacements_active_update_is_adopted_before_its_creation_arrives(
+    bill, workspace, org, registry
+):
+    bill(
+        _sub_event(
+            "evt_1", "customer.subscription.created", "active", created=100, sub_id="sub_old"
+        )
+    )
+    bill(
+        _sub_event(
+            "evt_2", "customer.subscription.deleted", "canceled", created=200, sub_id="sub_old"
+        )
+    )
+    result = bill(
+        _sub_event(
+            "evt_4", "customer.subscription.updated", "active", created=400, sub_id="sub_new"
+        )
+    )
+    assert result["status"] == "subscription_synced"
+    assert _config(workspace)["account_state"] == "active"
+    # Its late, older "incomplete" creation changes nothing.
+    late = bill(
+        _sub_event(
+            "evt_3", "customer.subscription.created", "incomplete", created=300, sub_id="sub_new"
+        )
+    )
+    assert late["status"] in ("subscription_synced", "stale")
+    assert _config(workspace)["account_state"] == "active"
+    assert registry.session.get(Organization, org).stripe_subscription_id == "sub_new"
+
+
+def test_a_delayed_incomplete_creation_never_reclaims_the_live_subscription(
+    bill, workspace, org, registry
+):
+    bill(
+        _sub_event(
+            "evt_1", "customer.subscription.created", "active", created=200, sub_id="sub_live"
+        )
+    )
+    result = bill(
+        _sub_event(
+            "evt_0", "customer.subscription.created", "incomplete", created=100, sub_id="sub_stray"
+        )
+    )
+    assert result["status"] == "not_current_subscription"
+    o = registry.session.get(Organization, org)
+    assert o.stripe_subscription_id == "sub_live" and o.status == "active"
+    # ...so the live subscription's later cancellation still lands.
+    bill(
+        _sub_event(
+            "evt_2", "customer.subscription.deleted", "canceled", created=300, sub_id="sub_live"
+        )
+    )
+    assert _config(workspace)["account_state"] == "expired"
+
+
+def test_an_incomplete_first_subscription_is_remembered_without_blocking_the_trial(
+    bill, workspace, org, registry
+):
+    bill(_sub_event("evt_1", "customer.subscription.created", "incomplete", created=100))
+    o = registry.session.get(Organization, org)
+    assert o.stripe_subscription_id == "sub_1"
+    assert o.status != "past_due"  # an unfinished first payment isn't a failed one
+    bill(_sub_event("evt_2", "customer.subscription.updated", "active", created=200))
+    assert _config(workspace)["account_state"] == "active"

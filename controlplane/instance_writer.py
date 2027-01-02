@@ -108,39 +108,52 @@ class InstanceWriter:
                 {"key": key, "value": value, "enc": False, "now": now},
             )
 
-    def apply_billing_state(self, values: dict[str, str], *, as_of: datetime) -> bool:
+    def apply_billing_state(self, values: dict[str, str], *, as_of: datetime, event_id: str) -> str:
         """Write billing config keys together, unless a newer billing event already did.
 
-        Stripe doesn't deliver events in order, so each write carries the event's
-        creation time and is kept in ``billing_synced_at``; an event at or before it
-        changes nothing. One transaction, with the watermark row locked on Postgres,
-        so two deliveries can't interleave (BUGS #372).
+        Stripe doesn't deliver events in order, so each write carries its event's
+        creation time and id, kept in ``billing_synced_at`` as ``<iso>|<event id>``.
+        One transaction. The watermark row is created first (``ON CONFLICT DO
+        NOTHING``) and then locked, so two first deliveries on Postgres serialize
+        instead of both seeing "no watermark" (BUGS #372).
 
         Returns:
-            True if written, False if a newer (or same-instant) event got there first.
+            ``applied``; ``replayed`` if this very event already took (a retry, so the
+            caller may finish its own work); ``stale`` if a strictly newer event did.
+            A different event in the same second is applied: it is a real change.
         """
         now = datetime.now(UTC)
+        upsert = text(
+            "INSERT INTO instance_config (key, value, is_encrypted, created_at, updated_at) "
+            "VALUES (:key, :value, :enc, :now, :now) "
+            "ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = :now"
+        )
         with self._engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO instance_config "
+                    "(key, value, is_encrypted, created_at, updated_at) "
+                    "VALUES (:key, '', :enc, :now, :now) ON CONFLICT (key) DO NOTHING"
+                ),
+                {"key": _BILLING_WATERMARK, "enc": False, "now": now},
+            )
             lock = " FOR UPDATE" if conn.dialect.name == "postgresql" else ""
             row = conn.execute(
                 text(f"SELECT value FROM instance_config WHERE key = :key{lock}"),
                 {"key": _BILLING_WATERMARK},
             ).first()
-            if row is not None and row[0]:
-                synced = datetime.fromisoformat(str(row[0]))
-                if (synced if synced.tzinfo else synced.replace(tzinfo=UTC)) >= as_of:
-                    return False
-            for key, value in {**values, _BILLING_WATERMARK: as_of.isoformat()}.items():
-                conn.execute(
-                    text(
-                        "INSERT INTO instance_config "
-                        "(key, value, is_encrypted, created_at, updated_at) "
-                        "VALUES (:key, :value, :enc, :now, :now) "
-                        "ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = :now"
-                    ),
-                    {"key": key, "value": value, "enc": False, "now": now},
-                )
-        return True
+            stored = str(row[0]) if row is not None and row[0] else ""
+            if stored:
+                when_raw, _, last_event = stored.partition("|")
+                if last_event and last_event == event_id:
+                    return "replayed"
+                synced = datetime.fromisoformat(when_raw)
+                if (synced if synced.tzinfo else synced.replace(tzinfo=UTC)) > as_of:
+                    return "stale"
+            mark = f"{as_of.isoformat()}|{event_id}"
+            for key, value in {**values, _BILLING_WATERMARK: mark}.items():
+                conn.execute(upsert, {"key": key, "value": value, "enc": False, "now": now})
+        return "applied"
 
     def grant_credits(
         self,

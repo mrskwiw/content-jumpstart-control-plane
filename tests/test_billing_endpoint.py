@@ -124,9 +124,9 @@ def test_a_subscription_reaches_the_workspace_through_the_webhook(factory):
     applied: list[dict[str, str]] = []
 
     class Writer:
-        def apply_billing_state(self, values, *, as_of):  # type: ignore[no-untyped-def]
+        def apply_billing_state(self, values, *, as_of, event_id):  # type: ignore[no-untyped-def]
             applied.append(values)
-            return True
+            return "applied"
 
     event = {
         "id": "evt_sub",

@@ -61,16 +61,18 @@ class _CustomerConflict(Exception):
 
 
 class SyncInstance(Protocol):
-    """Write billing config into one instance; False if a newer event already did."""
+    """Write billing config into one instance: ``applied`` / ``replayed`` / ``stale``."""
 
-    def __call__(self, instance: Instance, values: dict[str, str], as_of: datetime) -> bool: ...
+    def __call__(
+        self, instance: Instance, values: dict[str, str], as_of: datetime, event_id: str
+    ) -> str: ...
 
 
 def instance_sync_for(writer_for: Callable[[Instance], InstanceWriter]) -> SyncInstance:
     """Production :class:`SyncInstance`: the instance's writer, watermarked (BUGS #372)."""
 
-    def _sync(instance: Instance, values: dict[str, str], as_of: datetime) -> bool:
-        return writer_for(instance).apply_billing_state(values, as_of=as_of)
+    def _sync(instance: Instance, values: dict[str, str], as_of: datetime, event_id: str) -> str:
+        return writer_for(instance).apply_billing_state(values, as_of=as_of, event_id=event_id)
 
     return _sync
 
@@ -188,6 +190,7 @@ class BillingService:
             if isinstance(created, int | float)
             else self._now()
         )
+        event_id = str(event.get("id") or "")
         if etype == "invoice.paid":
             try:
                 return self._on_invoice_paid(obj)
@@ -195,11 +198,11 @@ class BillingService:
                 return self._conflict(conflict)
         if etype in ("customer.subscription.created", "customer.subscription.updated"):
             try:
-                return self._on_subscription_upsert(obj, as_of, created=etype.endswith("created"))
+                return self._on_subscription_upsert(obj, as_of, event_id)
             except _CustomerConflict as conflict:
                 return self._conflict(conflict)
         if etype == "customer.subscription.deleted":
-            return self._on_subscription_deleted(obj, as_of)
+            return self._on_subscription_deleted(obj, as_of, event_id)
         try:
             if etype in ("checkout.session.completed", "checkout.session.async_payment_succeeded"):
                 return self._on_checkout_completed(obj)
@@ -383,13 +386,16 @@ class BillingService:
                 raise _CustomerConflict(org.id, customer_id)
         return org
 
-    def _sync_workspaces(self, org: Organization, values: dict[str, str], as_of: datetime) -> str:
+    def _sync_workspaces(
+        self, org: Organization, values: dict[str, str], as_of: datetime, event_id: str
+    ) -> str:
         """Write ``values`` into each live instance of ``org`` (BUGS #372).
 
-        Returns ``applied``, ``stale`` (every instance already has a newer event),
+        Returns ``applied`` (at least one instance took it now or on an earlier try
+        of this same event), ``stale`` (every instance has a newer event),
         ``no_instance`` or ``not_wired``. A failed write raises :class:`BillingRetryError`
-        so the event isn't recorded and Stripe's redelivery tries again; the
-        watermark makes the repeat harmless on instances that did take it.
+        so the event isn't recorded and Stripe's redelivery tries again; instances
+        that already took it report ``replayed``, so the retry finishes the registry.
         """
         if self._sync is None:
             return "not_wired"
@@ -398,35 +404,36 @@ class BillingService:
             if inst.deprovisioned_at is not None:
                 continue
             try:
-                outcomes.append(self._sync(inst, values, as_of))
+                outcomes.append(self._sync(inst, values, as_of, event_id))
             except Exception as exc:  # noqa: BLE001 - any failure means "retry later"
                 raise BillingRetryError(f"instance {inst.id}: billing state not written") from exc
         if not outcomes:
             return "no_instance"
-        return "applied" if any(outcomes) else "stale"
+        return "stale" if all(o == "stale" for o in outcomes) else "applied"
 
     def _not_current(self, org: Organization, sub: dict[str, Any]) -> bool:
-        """An event for a subscription the org has since replaced."""
+        """An event for a subscription other than the org's recorded one."""
         current = org.stripe_subscription_id
         return bool(current) and sub.get("id") != current
 
     def _on_subscription_upsert(
-        self, sub: dict[str, Any], as_of: datetime, *, created: bool = False
+        self, sub: dict[str, Any], as_of: datetime, event_id: str
     ) -> dict[str, Any]:
         customer_id = sub.get("customer")
         org = self._org_for(sub)
         if org is None:
             return {"status": "no_org", "customer": customer_id}
-        # An update to a replaced subscription must not touch the live one; a newly
-        # created subscription is what replaces it.
-        if not created and self._not_current(org, sub):
-            return {"status": "not_current_subscription", "org": org.id}
 
         price_id = _price_id(sub)
         plan = self._registry.get_plan_by_stripe_price(price_id) if price_id else None
-        active = sub.get("status") in ("active", "trialing")
-
         state = _INSTANCE_STATE_FOR.get(str(sub.get("status")))
+        # A subscription other than the recorded one takes over only once it is live
+        # (active): that is a replacement, even if its creation event hasn't arrived.
+        # Anything else about another subscription (an old one's cancel, a stray or
+        # late "incomplete" creation) must not touch the live one.
+        if self._not_current(org, sub) and state != "active":
+            return {"status": "not_current_subscription", "org": org.id}
+
         if state is not None:
             values = {"account_state": state}
             if state == "active":
@@ -434,14 +441,18 @@ class BillingService:
                 if plan is not None:
                     values["plan_id"] = plan.id
                     values["monthly_credit_allowance"] = str(plan.monthly_credit_allowance)
-            if self._sync_workspaces(org, values, as_of) == "stale":
+            if self._sync_workspaces(org, values, as_of, event_id) == "stale":
                 return {"status": "stale", "org": org.id}
 
+        # The registry follows the workspace. An unfinished first payment (no mapped
+        # state) records the subscription id, so its later updates match, but leaves
+        # the org's status alone: it isn't a failed payment.
+        active = state == "active"
         self._registry.set_organization_billing(
             org.id,
             plan_id=plan.id if plan else None,
             stripe_subscription_id=sub.get("id"),
-            status=OrgStatus.ACTIVE if active else OrgStatus.PAST_DUE,
+            status=None if state is None else (OrgStatus.ACTIVE if active else OrgStatus.PAST_DUE),
         )
         return {
             "status": "subscription_synced",
@@ -450,7 +461,9 @@ class BillingService:
             "active": active,
         }
 
-    def _on_subscription_deleted(self, sub: dict[str, Any], as_of: datetime) -> dict[str, Any]:
+    def _on_subscription_deleted(
+        self, sub: dict[str, Any], as_of: datetime, event_id: str
+    ) -> dict[str, Any]:
         customer_id = sub.get("customer")
         org = (
             self._registry.get_organization_by_stripe_customer(customer_id) if customer_id else None
@@ -462,7 +475,7 @@ class BillingService:
             return {"status": "not_current_subscription", "org": org.id}
         # The workspace: no live subscription, so "expired" (spend down what was
         # bought). The registry keeps past_due as its grace marker.
-        if self._sync_workspaces(org, {"account_state": "expired"}, as_of) == "stale":
+        if self._sync_workspaces(org, {"account_state": "expired"}, as_of, event_id) == "stale":
             return {"status": "stale", "org": org.id}
         # Past-due (not immediately suspended) — a grace window before access is cut.
         self._registry.set_organization_billing(org.id, status=OrgStatus.PAST_DUE)
