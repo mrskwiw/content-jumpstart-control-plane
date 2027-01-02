@@ -64,8 +64,9 @@ class EncryptedDbSecretStore:
     """Production store: secrets encrypted-at-rest in the control-plane DB (Fernet).
 
     The master key lives OUTSIDE the DB (env / KMS), so a DB dump alone never exposes
-    a DSN. ``session_factory`` is the same one the app uses; each op is its own short
-    transaction. A decrypt failure (wrong/rotated key) raises :class:`SecretStoreError`
+    a DSN. ``session_factory`` should have its own pool (see
+    ``bootstrap._secrets_engine``); each op is its own short transaction.
+    A decrypt failure (wrong/rotated key) raises :class:`SecretStoreError`
     — loud, never silently treated as "not found".
     """
 

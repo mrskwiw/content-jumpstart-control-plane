@@ -17,6 +17,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict
 
 from controlplane.billing import (
@@ -25,6 +26,7 @@ from controlplane.billing import (
     GrantCredits,
     StripeGateway,
     StripeSignatureError,
+    instance_sync_for,
 )
 from controlplane.checkout import CheckoutError, CheckoutGateway, CheckoutService
 from controlplane.claim import NoAvailableSlotError
@@ -159,16 +161,26 @@ async def stripe_webhook(request: Request) -> dict[str, Any]:
     sig_header = request.headers.get("Stripe-Signature", "")
     session_factory = request.app.state.session_factory
 
-    with session_factory() as session:
-        registry = RegistryService(session)
-        service = BillingService(registry=registry, stripe=gateway, grant_credits=grant)
-        try:
-            return service.handle_webhook(payload, sig_header)
-        except StripeSignatureError as exc:
-            raise HTTPException(status_code=400, detail="Invalid Stripe signature") from exc
-        except BillingRetryError as exc:
-            # Not recorded: Stripe redelivers, and the retry is applied afresh.
-            raise HTTPException(status_code=503, detail="Billing event deferred") from exc
+    def _apply() -> dict[str, Any]:
+        with session_factory() as session:
+            registry = RegistryService(session)
+            service = BillingService(
+                registry=registry,
+                stripe=gateway,
+                grant_credits=grant,
+                # Subscriptions reach the workspace's own plan/trial/state (BUGS #372).
+                sync_instance=instance_sync_for(request.app.state.writer_for),
+            )
+            try:
+                return service.handle_webhook(payload, sig_header)
+            except StripeSignatureError as exc:
+                raise HTTPException(status_code=400, detail="Invalid Stripe signature") from exc
+            except BillingRetryError as exc:
+                # Not recorded: Stripe redelivers, and the retry is applied afresh.
+                raise HTTPException(status_code=503, detail="Billing event deferred") from exc
+
+    # Stripe and workspace-database calls block; keep them off the event loop.
+    return await run_in_threadpool(_apply)
 
 
 # ── Checkout endpoints (per-instance bearer token auth) ─────────────────────────

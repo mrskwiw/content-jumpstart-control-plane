@@ -221,6 +221,9 @@ class _Stripe:
     def construct_event(self, payload: bytes, sig_header: str) -> dict[str, Any]:
         return self.event
 
+    def list_subscriptions(self, customer_id: str) -> list[dict[str, Any]] | None:
+        return None
+
 
 def _billing(reg: RegistryService, event: dict[str, Any], grant: _Recorder) -> BillingService:
     return BillingService(

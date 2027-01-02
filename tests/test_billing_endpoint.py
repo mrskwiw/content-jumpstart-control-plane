@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
@@ -13,6 +14,7 @@ from sqlalchemy.pool import StaticPool
 from controlplane.billing import StripeSignatureError
 from controlplane.db import create_all
 from controlplane.main import app, configure
+from controlplane.models import Plan
 from controlplane.plans import seed_plans
 from controlplane.registry import RegistryService
 from provisioning.types import CertStatus, InstanceRecord
@@ -31,6 +33,9 @@ class FakeGateway:
         assert self.event is not None
         return self.event
 
+    def list_subscriptions(self, customer_id: str) -> list[dict[str, Any]] | None:
+        return None
+
 
 class RecordingGrant:
     def __init__(self) -> None:
@@ -44,6 +49,8 @@ class RecordingGrant:
 def _seed_org_instance(factory) -> None:  # type: ignore[no-untyped-def]
     with factory() as s:
         seed_plans(s)
+        s.get(Plan, "starter").stripe_price_id_month = "price_starter"
+        s.commit()
         reg = RegistryService(s)
         org = reg.create_organization(
             name="Acme", billing_email="a@acme.com", plan_id="starter", stripe_customer_id="cus_123"
@@ -117,3 +124,57 @@ def test_webhook_503_when_billing_unconfigured(factory):
     client = TestClient(app)
     resp = client.post("/webhooks/stripe", content=b"{}", headers={"Stripe-Signature": "s"})
     assert resp.status_code == 503
+
+
+def test_a_subscription_reaches_the_workspace_through_the_webhook(factory):
+    # BUGS #372: the live route must wire the instance sync, not just the registry.
+    applied: list[dict[str, str]] = []
+
+    class Writer:
+        def apply_billing_state(self, values):  # type: ignore[no-untyped-def]
+            applied.append(values)
+
+    event = {
+        "id": "evt_sub",
+        "type": "customer.subscription.created",
+        "created": 1_767_225_600,
+        "data": {
+            "object": {
+                "id": "sub_1",
+                "customer": "cus_123",
+                "status": "active",
+                "items": {"data": [{"price": {"id": "price_starter"}}]},
+            }
+        },
+    }
+    configure(
+        app,
+        session_factory=factory,
+        writer_for=lambda _inst: Writer(),  # type: ignore[arg-type,return-value]
+        stripe_gateway=FakeGateway(event),
+        grant_credits=RecordingGrant(),
+    )
+    resp = TestClient(app).post(
+        "/webhooks/stripe", content=b"{}", headers={"Stripe-Signature": "s"}
+    )
+    assert resp.status_code == 200
+    assert applied and applied[0]["account_state"] == "active"
+
+
+def test_a_slow_webhook_does_not_hold_up_other_requests(factory):
+    # Stripe and workspace calls block, so they must not run on the event loop.
+    on_loop: list[bool] = []
+
+    class Probe(FakeGateway):
+        def construct_event(self, payload: bytes, sig_header: str) -> dict[str, Any]:
+            try:
+                asyncio.get_running_loop()
+                on_loop.append(True)
+            except RuntimeError:
+                on_loop.append(False)
+            return super().construct_event(payload, sig_header)
+
+    client = _client(factory, Probe(_EVENT), RecordingGrant())
+    resp = client.post("/webhooks/stripe", content=b"{}", headers={"Stripe-Signature": "sig"})
+    assert resp.status_code == 200
+    assert on_loop == [False]

@@ -54,6 +54,9 @@ class FakeStripe:
         assert self.event is not None
         return self.event
 
+    def list_subscriptions(self, customer_id: str) -> list[dict[str, Any]] | None:
+        return None
+
 
 class RecordingGrant:
     def __init__(self) -> None:

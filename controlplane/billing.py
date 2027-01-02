@@ -6,9 +6,10 @@ Stripe webhook events into registry + credit-ledger effects:
 - ``invoice.paid`` → grant the plan's monthly credit allowance to the org's
   instance as a 30-day-expiry ``allowance`` credit lot (spec-billing-01 §D-BILL-4:
   plan credits roll 30 days then expire; FEFO consumes them first).
-- ``customer.subscription.created`` / ``.updated`` → set the org's plan + Stripe
-  subscription id + billing status from the subscription's price.
-- ``customer.subscription.deleted`` → mark the org past-due (grace before suspend).
+- ``customer.subscription.*`` → a trigger only: Stripe doesn't deliver events in
+  order, so the handler locks the org, lists the customer's subscriptions from Stripe
+  and writes the state of the one that counts to the workspace, then the registry
+  (plan, subscription id, status; past-due once nothing is live).
 
 Every effect is idempotent by Stripe **event id** (``IdempotencyKey``) so replayed or
 duplicated webhooks never double-grant. The design is dependency-injected: the Stripe
@@ -60,6 +61,53 @@ class _CustomerConflict(Exception):
         self.customer_id = customer_id
 
 
+class SyncInstance(Protocol):
+    """Write billing config keys into one instance, all or none."""
+
+    def __call__(self, instance: Instance, values: dict[str, str]) -> None: ...
+
+
+def instance_sync_for(writer_for: Callable[[Instance], InstanceWriter]) -> SyncInstance:
+    """Production :class:`SyncInstance`: the instance's own writer (BUGS #372)."""
+
+    def _sync(instance: Instance, values: dict[str, str]) -> None:
+        writer_for(instance).apply_billing_state(values)
+
+    return _sync
+
+
+# Stripe subscription status → the instance's ``account_state`` (read by its
+# entitlement gate, project/backend/services/account_state.py). Statuses absent here
+# (incomplete, incomplete_expired) change nothing on the instance: a first payment
+# that hasn't gone through yet must not end a running trial.
+_INSTANCE_STATE_FOR = {
+    "active": "active",
+    "trialing": "active",
+    "past_due": "past_due",
+    "unpaid": "past_due",
+    # No live subscription: purchased credits stay spendable until they run out.
+    # "paused" is a Stripe trial that ended with no payment method.
+    "paused": "expired",
+    "canceled": "expired",
+}
+
+# When a customer has several subscriptions, the most alive state counts.
+_STATE_RANK = {"active": 2, "past_due": 1, "expired": 0}
+
+
+def _deciding_subscription(subs: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The subscription that sets the org's entitlement: most alive, then newest.
+
+    None if none has a state that counts (only unfinished first payments).
+    """
+    counted = [s for s in subs if str(s.get("status")) in _INSTANCE_STATE_FOR]
+    return max(
+        counted,
+        key=lambda s: (_STATE_RANK[_INSTANCE_STATE_FOR[str(s["status"])]], s.get("created") or 0),
+        default=None,
+    )
+
+
 def grant_credits_for(writer_for: Callable[[Instance], InstanceWriter]) -> GrantCredits:
     """Production :data:`GrantCredits`: resolve the instance's writer and credit its
     owner account with a lot of the given ``source``.
@@ -98,6 +146,14 @@ class StripeGateway(Protocol):
         """
         ...
 
+    def list_subscriptions(self, customer_id: str) -> list[dict[str, Any]] | None:
+        """All the customer's subscriptions as they are now, ended ones included.
+
+        Empty if the customer no longer exists. None only if there is no Stripe to ask
+        (the stub): use the event's snapshot.
+        """
+        ...
+
 
 def _price_id(subscription: dict[str, Any]) -> str | None:
     """Pull the price id off a subscription's first line item, defensively."""
@@ -124,11 +180,15 @@ class BillingService:
         registry: RegistryService,
         stripe: StripeGateway,
         grant_credits: GrantCredits,
+        sync_instance: SyncInstance | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._registry = registry
         self._stripe = stripe
         self._grant = grant_credits
+        # None only in tests that don't exercise the instance side; production wires
+        # instance_sync_for(writer_for) (main.py).
+        self._sync = sync_instance
         self._now = now
 
     def handle_webhook(self, payload: bytes, sig_header: str) -> dict[str, Any]:
@@ -153,13 +213,13 @@ class BillingService:
                 return self._on_invoice_paid(obj)
             except _CustomerConflict as conflict:
                 return self._conflict(conflict)
-        if etype in ("customer.subscription.created", "customer.subscription.updated"):
+        if etype.startswith("customer.subscription."):
+            if etype.endswith(".deleted"):
+                obj = {**obj, "status": "canceled"}
             try:
-                return self._on_subscription_upsert(obj)
+                return self._on_subscription_event(obj)
             except _CustomerConflict as conflict:
                 return self._conflict(conflict)
-        if etype == "customer.subscription.deleted":
-            return self._on_subscription_deleted(obj)
         try:
             if etype in ("checkout.session.completed", "checkout.session.async_payment_succeeded"):
                 return self._on_checkout_completed(obj)
@@ -195,6 +255,9 @@ class BillingService:
                 # Stripe's redelivery can grant once the org is linked.
                 raise BillingRetryError(f"invoice {invoice.get('id')}: org not known yet")
             return {"status": "no_org", "customer": customer_id}
+        # Held until the allowance is recorded, so two invoices at once can't both
+        # see "nothing granted yet" and mint the same tier twice.
+        org = self._registry.lock_organization(org.id)
         lines = (invoice.get("lines") or {}).get("data")
         if lines is not None:
             # Grant for the plan this invoice bills. It can arrive before
@@ -249,14 +312,15 @@ class BillingService:
             }
             for inst in instances
         ]
+        # Record what was granted so the next create/update can be compared against
+        # it. plan_id alone can't serve: it is already the NEW tier by now. This comes
+        # before the audit event, whose commit would release the lock.
+        self._registry.record_allowance_granted(org.id, plan.id, self._now())
         self._registry.record_event(
             "billing.allowance_granted",
             organization_id=org.id,
             detail={"amount": plan.monthly_credit_allowance, "instances": len(granted)},
         )
-        # Record what was granted so the next create/update can be compared against
-        # it. plan_id alone can't serve: it is already the NEW tier by now.
-        self._registry.record_allowance_granted(org.id, plan.id, self._now())
         return {
             "status": "granted",
             "org": org.id,
@@ -343,15 +407,72 @@ class BillingService:
                 raise _CustomerConflict(org.id, customer_id)
         return org
 
-    def _on_subscription_upsert(self, sub: dict[str, Any]) -> dict[str, Any]:
-        customer_id = sub.get("customer")
-        org = self._org_for(sub)
+    def _sync_workspaces(self, org: Organization, values: dict[str, str]) -> None:
+        """Write ``values`` into each live instance of ``org`` (BUGS #372).
+
+        A failed write raises :class:`BillingRetryError`, so the event isn't recorded
+        and Stripe's redelivery tries again.
+        """
+        if self._sync is None:
+            return
+        for inst in self._registry.list_organization_instances(org.id):
+            if inst.deprovisioned_at is not None:
+                continue
+            try:
+                self._sync(inst, values)
+            except Exception as exc:  # noqa: BLE001 - any failure means "retry later"
+                raise BillingRetryError(f"instance {inst.id}: billing state not written") from exc
+
+    def _on_subscription_event(self, snapshot: dict[str, Any]) -> dict[str, Any]:
+        """Bring the workspace and registry to the customer's current Stripe state.
+
+        The event is only a trigger. Under the org's row lock, the subscriptions are
+        read from Stripe now, so out-of-order, same-second and concurrent deliveries
+        all converge on the same result (BUGS #372).
+        """
+        customer_id = snapshot.get("customer")
+        org = self._org_for(snapshot)
         if org is None:
             return {"status": "no_org", "customer": customer_id}
+        org = self._registry.lock_organization(org.id)  # held until the billing commit
 
+        try:
+            listed = self._stripe.list_subscriptions(customer_id) if customer_id else None
+        except Exception as exc:  # noqa: BLE001 - any failure means "retry later"
+            raise BillingRetryError(f"org {org.id}: subscriptions not readable") from exc
+        if listed is None:
+            listed = [snapshot]
+        elif not listed and (
+            org.stripe_subscription_id or str(snapshot.get("status")) in _INSTANCE_STATE_FOR
+        ):
+            # Deleted in Stripe, taking the subscription with it. The snapshot only
+            # proves there was one; it may be older, so it must not restore access.
+            sub_id = org.stripe_subscription_id or snapshot.get("id")
+            listed = [{"id": sub_id, "status": "canceled"}]
+        # Each subscription carries the org it was sold to; one sold to another org never
+        # decides this one, even if both hang off the same Stripe customer.
+        sub = _deciding_subscription(
+            [s for s in listed if (s.get("metadata") or {}).get("org_id") in (None, "", org.id)]
+        )
+        if sub is None:
+            return {"status": "no_change", "org": org.id}
+
+        state = _INSTANCE_STATE_FOR[str(sub["status"])]
+        active = state == "active"
         price_id = _price_id(sub)
         plan = self._registry.get_plan_by_stripe_price(price_id) if price_id else None
-        active = sub.get("status") in ("active", "trialing")
+        if active and plan is None:
+            # Don't guess the tier: retry until the price is mapped to a plan.
+            raise BillingRetryError(f"subscription {sub.get('id')}: no known plan price")
+
+        values = {"account_state": state}
+        if active and plan is not None:
+            values["trial_ends_at"] = ""  # a paid plan ends the trial's deadline
+            values["plan_id"] = plan.id
+            values["monthly_credit_allowance"] = str(plan.monthly_credit_allowance)
+        self._sync_workspaces(org, values)
+
+        # Past-due (not suspended) once nothing is live: a grace window.
         self._registry.set_organization_billing(
             org.id,
             plan_id=plan.id if plan else None,
@@ -359,22 +480,11 @@ class BillingService:
             status=OrgStatus.ACTIVE if active else OrgStatus.PAST_DUE,
         )
         return {
-            "status": "subscription_synced",
+            "status": "subscription_canceled" if state == "expired" else "subscription_synced",
             "org": org.id,
             "plan": plan.id if plan else None,
             "active": active,
         }
-
-    def _on_subscription_deleted(self, sub: dict[str, Any]) -> dict[str, Any]:
-        customer_id = sub.get("customer")
-        org = (
-            self._registry.get_organization_by_stripe_customer(customer_id) if customer_id else None
-        )
-        if org is None:
-            return {"status": "no_org", "customer": customer_id}
-        # Past-due (not immediately suspended) — a grace window before access is cut.
-        self._registry.set_organization_billing(org.id, status=OrgStatus.PAST_DUE)
-        return {"status": "subscription_canceled", "org": org.id}
 
     def _on_checkout_completed(self, session: dict[str, Any]) -> dict[str, Any]:
         """One-time credit top-up purchase → grant a NEVER-expiring ``topup`` lot.

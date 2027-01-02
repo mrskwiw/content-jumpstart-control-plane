@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from fastapi import FastAPI
-from sqlalchemy import create_engine
+from sqlalchemy import Engine, create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from controlplane.billing import grant_credits_for
@@ -46,6 +46,20 @@ def _normalize_db_url(url: str) -> str:
     if url.startswith("postgres://"):
         return "postgresql://" + url[len("postgres://") :]
     return url
+
+
+def _secrets_engine(url: str, registry_engine: Engine) -> Engine:
+    """A small pool of its own for secret reads (Codex on #372).
+
+    Callers already hold a registry connection, often with an org locked, when they
+    resolve a workspace's DSN. Sharing one pool would let a burst of them fill it and
+    each wait on the others. In-memory SQLite (tests) lives in a single connection, so
+    it has to share.
+    """
+    parsed = registry_engine.url
+    if parsed.get_backend_name() == "sqlite" and parsed.database in (None, "", ":memory:"):
+        return registry_engine
+    return create_engine(url, future=True, pool_size=2, max_overflow=3)
 
 
 @dataclass(frozen=True)
@@ -78,7 +92,10 @@ def compose(database_url: str) -> Composition:
     with session_factory() as session:
         seed_plans(session)
 
-    store = EncryptedDbSecretStore.from_env(session_factory)
+    secrets_engine = _secrets_engine(_normalize_db_url(database_url), engine)
+    store = EncryptedDbSecretStore.from_env(
+        sessionmaker(bind=secrets_engine, class_=Session, expire_on_commit=False, future=True)
+    )
 
     def writer_for(instance: Instance):  # type: ignore[no-untyped-def]
         ref = instance.secret_ref

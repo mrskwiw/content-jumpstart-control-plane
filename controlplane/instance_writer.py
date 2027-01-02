@@ -105,6 +105,22 @@ class InstanceWriter:
                 {"key": key, "value": value, "enc": False, "now": now},
             )
 
+    def apply_billing_state(self, values: dict[str, str]) -> None:
+        """Write billing config keys together, in one transaction (BUGS #372).
+
+        The caller holds the org's registry lock and has just read the subscription
+        from Stripe, so the values are current; no ordering check is needed here.
+        """
+        now = datetime.now(UTC)
+        upsert = text(
+            "INSERT INTO instance_config (key, value, is_encrypted, created_at, updated_at) "
+            "VALUES (:key, :value, :enc, :now, :now) "
+            "ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = :now"
+        )
+        with self._engine.begin() as conn:
+            for key, value in values.items():
+                conn.execute(upsert, {"key": key, "value": value, "enc": False, "now": now})
+
     def grant_credits(
         self,
         *,
