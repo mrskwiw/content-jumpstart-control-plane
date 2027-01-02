@@ -107,6 +107,14 @@ def _price_id(subscription: dict[str, Any]) -> str | None:
     return ((items[0] or {}).get("price") or {}).get("id")
 
 
+def _is_proration(line: dict[str, Any]) -> bool:
+    """Whether an invoice line is a proration adjustment (both API shapes)."""
+    if line.get("proration"):
+        return True
+    item = ((line.get("parent") or {}).get("subscription_item_details")) or {}
+    return bool(item.get("proration"))
+
+
 class BillingService:
     """Applies verified Stripe events to the registry + instance credit ledger."""
 
@@ -141,7 +149,10 @@ class BillingService:
         etype = event.get("type", "")
         obj = (event.get("data") or {}).get("object") or {}
         if etype == "invoice.paid":
-            return self._on_invoice_paid(obj)
+            try:
+                return self._on_invoice_paid(obj)
+            except _CustomerConflict as conflict:
+                return self._conflict(conflict)
         if etype in ("customer.subscription.created", "customer.subscription.updated"):
             try:
                 return self._on_subscription_upsert(obj)
@@ -171,10 +182,18 @@ class BillingService:
 
     def _on_invoice_paid(self, invoice: dict[str, Any]) -> dict[str, Any]:
         customer_id = invoice.get("customer")
-        org = (
-            self._registry.get_organization_by_stripe_customer(customer_id) if customer_id else None
+        # The subscription's metadata (org_id, written at checkout) is copied onto its
+        # invoices: subscription_details (older API versions) or parent.subscription_details.
+        details = invoice.get("subscription_details") or (
+            (invoice.get("parent") or {}).get("subscription_details") or {}
         )
+        org = self._org_for({"customer": customer_id, "metadata": details.get("metadata") or {}})
         if org is None:
+            if str(invoice.get("billing_reason") or "").startswith("subscription"):
+                # A paid subscription invoice whose org isn't known *yet* (its
+                # subscription event may still be on the way): don't record it, so
+                # Stripe's redelivery can grant once the org is linked.
+                raise BillingRetryError(f"invoice {invoice.get('id')}: org not known yet")
             return {"status": "no_org", "customer": customer_id}
         lines = (invoice.get("lines") or {}).get("data")
         if lines is not None:
@@ -253,7 +272,9 @@ class BillingService:
         """
         # A plan change bills a proration credit for the old price next to the charge
         # for the new one; only charged lines (amount > 0) say what tier was bought.
+        # Among those, the recurring line (not a proration adjustment) decides.
         charged = [ln for ln in lines if ln and (ln.get("amount") is None or ln["amount"] > 0)]
+        charged.sort(key=_is_proration)  # False (recurring) first; stable otherwise
         for line in charged:
             price = line.get("price")
             candidates = [

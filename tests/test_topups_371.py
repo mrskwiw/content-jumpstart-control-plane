@@ -602,3 +602,90 @@ def test_a_prorated_invoice_grants_the_new_tier(registry, order):
     }
     result = _billing(registry, event, _KeyedRecorder()).handle_webhook(b"", "")
     assert result["status"] == "granted" and result["amount"] == 6_000
+
+
+# ── Codex round 3 on the control-plane change ───────────────────────────────────
+
+
+def _agency_priced(registry: RegistryService) -> None:
+    for plan_id, price in (("starter", "price_starter"), ("agency", "price_agency")):
+        registry.session.get(Plan, plan_id).stripe_price_id_month = price  # type: ignore[union-attr]
+    registry.session.commit()
+
+
+@pytest.mark.parametrize("shape", ["subscription_details", "parent"])
+def test_an_invoice_before_the_customer_link_finds_the_org_by_subscription_metadata(
+    registry, shape
+):
+    org_id = _org(registry)
+    _agency_priced(registry)
+    details = {"metadata": {"org_id": org_id}}
+    invoice = {
+        "id": "in_first",
+        "customer": "cus_fresh",
+        "billing_reason": "subscription_create",
+        "lines": {"data": [{"amount": 300_000, "price": {"id": "price_agency"}}]},
+    }
+    if shape == "parent":
+        invoice["parent"] = {"subscription_details": details}
+    else:
+        invoice["subscription_details"] = details
+    grant = _KeyedRecorder()
+    event = {"id": f"evt_inv_{shape}", "type": "invoice.paid", "data": {"object": invoice}}
+    result = _billing(registry, event, grant).handle_webhook(b"", "")
+    assert result["status"] == "granted" and [c[1] for c in grant.calls] == [6_000]
+    assert registry.session.get(Organization, org_id).stripe_customer_id == "cus_fresh"
+
+
+def test_a_subscription_invoice_with_no_org_yet_is_retried_not_dropped(registry):
+    from controlplane.billing import BillingRetryError
+
+    _org(registry)
+    event = {
+        "id": "evt_orphan",
+        "type": "invoice.paid",
+        "data": {
+            "object": {
+                "id": "in_o",
+                "customer": "cus_nobody",
+                "billing_reason": "subscription_create",
+                "lines": {"data": [{"amount": 50_000, "price": {"id": "price_x"}}]},
+            }
+        },
+    }
+    with pytest.raises(BillingRetryError):
+        _billing(registry, event, _KeyedRecorder()).handle_webhook(b"", "")
+    assert registry.get_idempotency("evt_orphan") is None
+
+
+@pytest.mark.parametrize("order", ["proration-first", "recurring-first"])
+@pytest.mark.parametrize("flag", ["proration", "parent"])
+def test_a_renewal_grants_the_recurring_plan_not_a_positive_proration(registry, order, flag):
+    org_id = _org(registry)
+    registry.set_organization_stripe_customer(org_id, "cus_rn")
+    _agency_priced(registry)
+
+    def line(price: str, amount: int, proration: bool) -> dict[str, Any]:
+        base: dict[str, Any] = {"amount": amount, "price": {"id": price}}
+        if flag == "proration":
+            base["proration"] = proration
+        else:
+            base["parent"] = {"subscription_item_details": {"proration": proration}}
+        return base
+
+    adj, recurring = line("price_starter", 20_000, True), line("price_agency", 300_000, False)
+    lines = [adj, recurring] if order == "proration-first" else [recurring, adj]
+    event = {
+        "id": f"evt_rn_{order}_{flag}",
+        "type": "invoice.paid",
+        "data": {
+            "object": {
+                "id": f"in_rn_{order}_{flag}",
+                "customer": "cus_rn",
+                "billing_reason": "subscription_cycle",
+                "lines": {"data": lines},
+            }
+        },
+    }
+    result = _billing(registry, event, _KeyedRecorder()).handle_webhook(b"", "")
+    assert result["status"] == "granted" and result["amount"] == 6_000
