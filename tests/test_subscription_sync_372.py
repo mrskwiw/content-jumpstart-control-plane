@@ -253,6 +253,18 @@ def test_the_newest_of_two_live_subscriptions_sets_the_plan(
     assert _org(registry, org).stripe_subscription_id == "sub_a"
 
 
+def test_a_subscription_tagged_for_another_org_never_counts(
+    deliver, stripe, workspace, org, registry
+):
+    stripe.now("active", sub_id="sub_mine", created=1, price="price_starter")
+    stripe.now("active", sub_id="sub_theirs", created=2, price="price_agency")
+    stripe.subs["sub_mine"]["metadata"] = {"org_id": org}
+    stripe.subs["sub_theirs"]["metadata"] = {"org_id": "someone-else"}
+    deliver("evt_1", "updated", "active", sub_id="sub_mine", price="price_starter")
+    assert _config(workspace)["plan_id"] == "starter"
+    assert _org(registry, org).stripe_subscription_id == "sub_mine"
+
+
 def test_without_a_stripe_to_ask_the_events_snapshot_is_used(
     deliver, stripe, workspace, org, monkeypatch
 ):

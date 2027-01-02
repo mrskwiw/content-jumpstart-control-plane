@@ -56,7 +56,8 @@ def _secrets_engine(url: str, registry_engine: Engine) -> Engine:
     each wait on the others. In-memory SQLite (tests) lives in a single connection, so
     it has to share.
     """
-    if registry_engine.url.get_backend_name() == "sqlite" and not registry_engine.url.database:
+    parsed = registry_engine.url
+    if parsed.get_backend_name() == "sqlite" and parsed.database in (None, "", ":memory:"):
         return registry_engine
     return create_engine(url, future=True, pool_size=2, max_overflow=3)
 

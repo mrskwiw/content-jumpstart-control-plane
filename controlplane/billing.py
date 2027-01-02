@@ -449,7 +449,11 @@ class BillingService:
             # proves there was one; it may be older, so it must not restore access.
             sub_id = org.stripe_subscription_id or snapshot.get("id")
             listed = [{"id": sub_id, "status": "canceled"}]
-        sub = _deciding_subscription(listed)
+        # Each subscription carries the org it was sold to; one sold to another org never
+        # decides this one, even if both hang off the same Stripe customer.
+        sub = _deciding_subscription(
+            [s for s in listed if (s.get("metadata") or {}).get("org_id") in (None, "", org.id)]
+        )
         if sub is None:
             return {"status": "no_change", "org": org.id}
 

@@ -35,3 +35,11 @@ def test_a_secret_can_be_read_while_every_registry_connection_is_busy(
     finally:
         for session in busy:
             session.close()
+
+
+@pytest.mark.parametrize("url", ["sqlite://", "sqlite:///:memory:"])
+def test_an_in_memory_database_is_shared(url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CONTROL_PLANE_SECRET_KEY", Fernet.generate_key().decode())
+    store = compose(url).store
+    store.put("secret://a", "dsn-a")
+    assert store.get("secret://a") == "dsn-a"
