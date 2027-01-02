@@ -117,3 +117,39 @@ def test_webhook_503_when_billing_unconfigured(factory):
     client = TestClient(app)
     resp = client.post("/webhooks/stripe", content=b"{}", headers={"Stripe-Signature": "s"})
     assert resp.status_code == 503
+
+
+def test_a_subscription_reaches_the_workspace_through_the_webhook(factory):
+    # BUGS #372: the live route must wire the instance sync, not just the registry.
+    applied: list[dict[str, str]] = []
+
+    class Writer:
+        def apply_billing_state(self, values, *, as_of):  # type: ignore[no-untyped-def]
+            applied.append(values)
+            return True
+
+    event = {
+        "id": "evt_sub",
+        "type": "customer.subscription.created",
+        "created": 1_767_225_600,
+        "data": {
+            "object": {
+                "id": "sub_1",
+                "customer": "cus_123",
+                "status": "active",
+                "items": {"data": [{"price": {"id": "price_none"}}]},
+            }
+        },
+    }
+    configure(
+        app,
+        session_factory=factory,
+        writer_for=lambda _inst: Writer(),  # type: ignore[arg-type,return-value]
+        stripe_gateway=FakeGateway(event),
+        grant_credits=RecordingGrant(),
+    )
+    resp = TestClient(app).post(
+        "/webhooks/stripe", content=b"{}", headers={"Stripe-Signature": "s"}
+    )
+    assert resp.status_code == 200
+    assert applied and applied[0]["account_state"] == "active"

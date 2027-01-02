@@ -25,6 +25,7 @@ from controlplane.billing import (
     GrantCredits,
     StripeGateway,
     StripeSignatureError,
+    instance_sync_for,
 )
 from controlplane.checkout import CheckoutError, CheckoutGateway, CheckoutService
 from controlplane.claim import NoAvailableSlotError
@@ -161,7 +162,13 @@ async def stripe_webhook(request: Request) -> dict[str, Any]:
 
     with session_factory() as session:
         registry = RegistryService(session)
-        service = BillingService(registry=registry, stripe=gateway, grant_credits=grant)
+        service = BillingService(
+            registry=registry,
+            stripe=gateway,
+            grant_credits=grant,
+            # Subscriptions reach the workspace's own plan/trial/state (BUGS #372).
+            sync_instance=instance_sync_for(request.app.state.writer_for),
+        )
         try:
             return service.handle_webhook(payload, sig_header)
         except StripeSignatureError as exc:

@@ -23,6 +23,9 @@ from datetime import UTC, datetime
 import bcrypt
 from sqlalchemy import Engine, create_engine, text
 
+# instance_config key holding the creation time of the last billing event applied.
+_BILLING_WATERMARK = "billing_synced_at"
+
 # Namespace for keyed credit lots (uuid5 of the fulfilment key).
 _LOT_KEY_NAMESPACE = uuid.UUID("6f1c2f5e-3b0e-4c61-9a57-0c8d1e1f7a01")
 
@@ -104,6 +107,40 @@ class InstanceWriter:
                 ),
                 {"key": key, "value": value, "enc": False, "now": now},
             )
+
+    def apply_billing_state(self, values: dict[str, str], *, as_of: datetime) -> bool:
+        """Write billing config keys together, unless a newer billing event already did.
+
+        Stripe doesn't deliver events in order, so each write carries the event's
+        creation time and is kept in ``billing_synced_at``; an event at or before it
+        changes nothing. One transaction, with the watermark row locked on Postgres,
+        so two deliveries can't interleave (BUGS #372).
+
+        Returns:
+            True if written, False if a newer (or same-instant) event got there first.
+        """
+        now = datetime.now(UTC)
+        with self._engine.begin() as conn:
+            lock = " FOR UPDATE" if conn.dialect.name == "postgresql" else ""
+            row = conn.execute(
+                text(f"SELECT value FROM instance_config WHERE key = :key{lock}"),
+                {"key": _BILLING_WATERMARK},
+            ).first()
+            if row is not None and row[0]:
+                synced = datetime.fromisoformat(str(row[0]))
+                if (synced if synced.tzinfo else synced.replace(tzinfo=UTC)) >= as_of:
+                    return False
+            for key, value in {**values, _BILLING_WATERMARK: as_of.isoformat()}.items():
+                conn.execute(
+                    text(
+                        "INSERT INTO instance_config "
+                        "(key, value, is_encrypted, created_at, updated_at) "
+                        "VALUES (:key, :value, :enc, :now, :now) "
+                        "ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = :now"
+                    ),
+                    {"key": key, "value": value, "enc": False, "now": now},
+                )
+        return True
 
     def grant_credits(
         self,
