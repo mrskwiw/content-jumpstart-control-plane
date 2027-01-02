@@ -283,6 +283,19 @@ class RegistryService:
                 return inst.subdomain_fqdn
         return None
 
+    def lock_organization(self, organization_id: str) -> Organization:
+        """Lock an org's row until this session next commits, and re-read it.
+
+        Serializes billing updates for one org across workers. Postgres only: SQLite
+        (tests) has no row locks and ignores ``FOR UPDATE``.
+        """
+        return self.session.execute(
+            select(Organization)
+            .where(Organization.id == organization_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one()
+
     def set_organization_billing(
         self,
         organization_id: str,

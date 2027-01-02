@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from datetime import UTC, datetime
+from itertools import permutations
 from typing import Any
 
 import pytest
@@ -71,11 +72,24 @@ def _config(eng: Engine) -> dict[str, str]:
 
 
 class _Stripe:
+    """Stripe as it is now (``subs``), and the event being delivered."""
+
     def __init__(self) -> None:
         self.event: dict[str, Any] = {}
+        self.subs: dict[str, dict[str, Any]] = {}
+        self.down = False
 
     def construct_event(self, payload: bytes, sig_header: str) -> dict[str, Any]:
         return self.event
+
+    def list_subscriptions(self, customer_id: str) -> list[dict[str, Any]] | None:
+        if self.down:
+            raise OSError("stripe unreachable")
+        return [s for s in self.subs.values() if s["customer"] == customer_id]
+
+    def now(self, status: str, *, sub_id: str = "sub_1", created: int = 1, **kw: Any) -> None:
+        """Set a subscription's current state in Stripe."""
+        self.subs[sub_id] = _sub(status, sub_id=sub_id, created=created, **kw)
 
 
 class _Grant:
@@ -101,9 +115,13 @@ def org(registry: RegistryService) -> str:
 
 
 @pytest.fixture
-def bill(registry: RegistryService, workspace: Engine):
-    """Deliver one event through a BillingService whose instance writes hit ``workspace``."""
-    stripe = _Stripe()
+def stripe() -> _Stripe:
+    return _Stripe()
+
+
+@pytest.fixture
+def deliver(registry: RegistryService, workspace: Engine, stripe: _Stripe):
+    """Deliver an event carrying ``status`` (its snapshot, which may be out of date)."""
     writer = InstanceWriter("sqlite://", engine=workspace)
     svc = BillingService(
         registry=registry,
@@ -113,102 +131,165 @@ def bill(registry: RegistryService, workspace: Engine):
         now=lambda: datetime(2027, 1, 5, tzinfo=UTC),
     )
 
-    def deliver(event: dict[str, Any]) -> dict[str, Any]:
-        stripe.event = event
+    def _deliver(event_id: str, kind: str, status: str, **kw: Any) -> dict[str, Any]:
+        stripe.event = _event(event_id, kind, status, **kw)
         return svc.handle_webhook(b"", "")
 
-    return deliver
+    return _deliver
 
 
-def _sub_event(
-    event_id: str,
-    etype: str,
-    status: str,
-    *,
-    created: int,
-    price: str = "price_agency",
-    sub_id: str = "sub_1",
+def _sub(
+    status: str, *, sub_id: str = "sub_1", created: int = 1, price: str = "price_agency"
 ) -> dict[str, Any]:
     return {
-        "id": event_id,
-        "type": etype,
+        "id": sub_id,
+        "customer": "cus_1",
+        "status": status,
         "created": created,
-        "data": {
-            "object": {
-                "id": sub_id,
-                "customer": "cus_1",
-                "status": status,
-                "items": {"data": [{"price": {"id": price}}]},
-            }
-        },
+        "items": {"data": [{"price": {"id": price}}]},
     }
 
 
-def test_subscribing_ends_the_trial_on_the_workspace(bill, workspace, org, registry):
-    bill(_sub_event("evt_1", "customer.subscription.created", "active", created=100))
+def _event(event_id: str, kind: str, status: str, **kw: Any) -> dict[str, Any]:
+    return {
+        "id": event_id,
+        "type": f"customer.subscription.{kind}",
+        "data": {"object": _sub(status, **kw)},
+    }
+
+
+def _org(registry: RegistryService, org_id: str) -> Organization:
+    o = registry.session.get(Organization, org_id)
+    assert o is not None
+    return o
+
+
+def test_subscribing_ends_the_trial_on_the_workspace(deliver, stripe, workspace, org, registry):
+    stripe.now("active")
+    assert deliver("evt_1", "created", "active")["status"] == "subscription_synced"
     cfg = _config(workspace)
-    assert cfg["account_state"] == "active"
-    assert cfg["plan_id"] == "agency"
     agency = registry.session.get(Plan, "agency")
     assert agency is not None
+    assert cfg["account_state"] == "active" and cfg["plan_id"] == "agency"
     assert cfg["monthly_credit_allowance"] == str(agency.monthly_credit_allowance)
     assert cfg["trial_ends_at"] == ""  # the trial deadline no longer applies
 
 
-@pytest.mark.parametrize("status", ["past_due", "unpaid"])
-def test_a_failing_subscription_blocks_spending_on_the_workspace(bill, workspace, org, status):
-    bill(_sub_event("evt_1", "customer.subscription.created", "active", created=100))
-    bill(_sub_event("evt_2", "customer.subscription.updated", status, created=200))
-    assert _config(workspace)["account_state"] == "past_due"
+@pytest.mark.parametrize(
+    "status,state",
+    [
+        ("past_due", "past_due"),
+        ("unpaid", "past_due"),
+        ("canceled", "expired"),  # purchased credits stay spendable until zero
+        ("paused", "expired"),  # a Stripe trial that ended with no payment method
+    ],
+)
+def test_a_subscription_that_stops_paying_reaches_both_stores(
+    deliver, stripe, workspace, org, registry, status, state
+):
+    stripe.now("trialing")
+    deliver("evt_1", "created", "trialing")
+    assert _config(workspace)["account_state"] == "active"
+    stripe.now(status)
+    deliver("evt_2", "updated", status)
+    assert _config(workspace)["account_state"] == state
+    assert _org(registry, org).status == "past_due"
+    stripe.now("active")  # ...and back, once they pay
+    deliver("evt_3", "updated", "active")
+    assert _config(workspace)["account_state"] == "active"
+    assert _org(registry, org).status == "active"
 
 
 @pytest.mark.parametrize("status", ["incomplete", "incomplete_expired"])
-def test_an_unfinished_first_payment_leaves_the_trial_alone(bill, workspace, org, status):
-    bill(_sub_event("evt_1", "customer.subscription.created", status, created=100))
+def test_an_unfinished_first_payment_changes_nothing(
+    deliver, stripe, workspace, org, registry, status
+):
+    before = _org(registry, org).status
+    stripe.now(status)
+    assert deliver("evt_1", "created", status)["status"] == "no_change"
     cfg = _config(workspace)
     assert cfg["account_state"] == "trial" and cfg["trial_ends_at"] == TRIAL_END
+    assert _org(registry, org).status == before
 
 
-def test_a_late_older_event_never_undoes_a_newer_one(bill, workspace, org):
-    # Stripe doesn't guarantee order: the past_due snapshot from t=100 lands after active at t=200.
-    bill(_sub_event("evt_new", "customer.subscription.updated", "active", created=200))
-    result = bill(_sub_event("evt_old", "customer.subscription.updated", "past_due", created=100))
-    assert result["status"] == "stale"
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+def test_any_delivery_order_converges_on_what_stripe_says(
+    deliver, stripe, workspace, org, registry, order
+):
+    # A replacement was created, activated and canceled; the original stays canceled too.
+    stripe.now("canceled", sub_id="sub_old", created=1)
+    stripe.now("canceled", sub_id="sub_new", created=2)
+    events = [("created", "incomplete"), ("updated", "active"), ("deleted", "canceled")]
+    for n in order:
+        kind, status = events[n]
+        deliver(f"evt_{n}", kind, status, sub_id="sub_new", created=2)
+    assert _config(workspace)["account_state"] == "expired"
+    o = _org(registry, org)
+    assert o.status == "past_due" and o.stripe_subscription_id == "sub_new"
+
+
+@pytest.mark.parametrize("ended", ["canceled", "incomplete", "past_due"])
+def test_an_event_for_another_subscription_keeps_the_live_one(
+    deliver, stripe, workspace, org, registry, ended
+):
+    stripe.now("active", sub_id="sub_live", created=1)
+    stripe.now(ended, sub_id="sub_other", created=2)
+    deliver("evt_1", "updated", ended, sub_id="sub_other", created=2)
     assert _config(workspace)["account_state"] == "active"
+    assert _org(registry, org).stripe_subscription_id == "sub_live"
 
 
-def test_cancelling_lets_the_workspace_spend_down_what_it_bought(bill, workspace, org):
-    bill(_sub_event("evt_1", "customer.subscription.created", "active", created=100))
-    bill(_sub_event("evt_2", "customer.subscription.deleted", "canceled", created=200))
-    # "expired": no live subscription; purchased credits stay spendable until zero.
+def test_the_newest_of_two_live_subscriptions_sets_the_plan(
+    deliver, stripe, workspace, org, registry
+):
+    stripe.now("active", sub_id="sub_a", created=1, price="price_starter")
+    stripe.now("active", sub_id="sub_b", created=2, price="price_agency")
+    deliver("evt_1", "updated", "active", sub_id="sub_a", created=1, price="price_starter")
+    assert _config(workspace)["plan_id"] == "agency"
+    stripe.now("canceled", sub_id="sub_b", created=2)  # the other one is still live
+    deliver("evt_2", "deleted", "canceled", sub_id="sub_b", created=2)
+    assert _config(workspace)["account_state"] == "active"
+    assert _config(workspace)["plan_id"] == "starter"
+    assert _org(registry, org).stripe_subscription_id == "sub_a"
+
+
+def test_a_deleted_customer_falls_back_to_the_events_snapshot(
+    deliver, stripe, workspace, org, monkeypatch
+):
+    monkeypatch.setattr(stripe, "list_subscriptions", lambda customer_id: None)
+    deliver("evt_1", "deleted", "active")  # "deleted" means canceled, whatever it carries
     assert _config(workspace)["account_state"] == "expired"
 
 
-def test_deleting_an_old_subscription_leaves_the_current_one_alone(bill, workspace, org, registry):
-    bill(
-        _sub_event(
-            "evt_1", "customer.subscription.created", "active", created=100, sub_id="sub_new"
-        )
-    )
-    result = bill(
-        _sub_event(
-            "evt_2", "customer.subscription.deleted", "canceled", created=200, sub_id="sub_old"
-        )
-    )
-    assert result["status"] == "not_current_subscription"
-    assert _config(workspace)["account_state"] == "active"
-    assert registry.session.get(Organization, org).stripe_subscription_id == "sub_new"
+def test_an_unmapped_price_is_retried_until_it_is_mapped(deliver, stripe, workspace, org, registry):
+    stripe.now("active", price="price_new")
+    with pytest.raises(BillingRetryError):
+        deliver("evt_1", "created", "active", price="price_new")
+    assert _config(workspace)["account_state"] == "trial"
+    registry.session.get(Plan, "agency").stripe_price_id_month = "price_new"
+    registry.session.commit()
+    deliver("evt_1", "created", "active", price="price_new")
+    assert _config(workspace)["plan_id"] == "agency"
 
 
-def test_a_failed_workspace_write_is_retried_not_recorded(registry, org):
+def test_stripe_being_unreachable_is_retried_not_recorded(
+    deliver, stripe, workspace, org, registry
+):
+    stripe.now("active")
+    stripe.down = True
+    with pytest.raises(BillingRetryError):
+        deliver("evt_1", "created", "active")
+    assert registry.get_idempotency("evt_1") is None
+    assert _config(workspace)["account_state"] == "trial"
+
+
+def test_a_failed_workspace_write_is_retried_not_recorded(registry, stripe, org):
     class Down:
-        def apply_billing_state(
-            self, values: dict[str, str], *, as_of: datetime, event_id: str
-        ) -> str:
+        def apply_billing_state(self, values: dict[str, str]) -> None:
             raise OSError("instance DB unreachable")
 
-    stripe = _Stripe()
-    stripe.event = _sub_event("evt_1", "customer.subscription.created", "active", created=100)
+    stripe.now("active")
+    stripe.event = _event("evt_1", "created", "active")
     svc = BillingService(
         registry=registry,
         stripe=stripe,
@@ -218,49 +299,13 @@ def test_a_failed_workspace_write_is_retried_not_recorded(registry, org):
     with pytest.raises(BillingRetryError):
         svc.handle_webhook(b"", "")
     assert registry.get_idempotency("evt_1") is None  # Stripe's redelivery is applied afresh
-
-
-def test_a_deprovisioned_workspace_is_skipped(bill, workspace, org, registry):
-    inst = registry.list_organization_instances(org)[0]
-    inst.deprovisioned_at = datetime(2027, 1, 2, tzinfo=UTC)
-    registry.session.commit()
-    result = bill(_sub_event("evt_1", "customer.subscription.created", "active", created=100))
-    assert result["status"] == "subscription_synced"
-    assert _config(workspace)["account_state"] == "trial"
-
-
-def test_billing_state_is_written_together_behind_a_watermark(workspace):
-    writer = InstanceWriter("sqlite://", engine=workspace)
-    t1, t2 = datetime(2027, 1, 1, tzinfo=UTC), datetime(2027, 1, 2, tzinfo=UTC)
-    first = {"account_state": "active", "plan_id": "agency"}
-    assert writer.apply_billing_state(first, as_of=t2, event_id="evt_a") == "applied"
-    older = {"account_state": "past_due"}
-    assert writer.apply_billing_state(older, as_of=t1, event_id="evt_b") == "stale"
-    # The same event again (a retry): it already took, so the caller may finish its work.
-    assert writer.apply_billing_state(first, as_of=t2, event_id="evt_a") == "replayed"
-    cfg = _config(workspace)
-    assert cfg["account_state"] == "active" and cfg["plan_id"] == "agency"
-    # A different event in the same second is a real change, not a replay.
-    cancel = {"account_state": "expired"}
-    assert writer.apply_billing_state(cancel, as_of=t2, event_id="evt_c") == "applied"
-    assert _config(workspace)["account_state"] == "expired"
-
-
-# ── Codex round 1 on #372 ────────────────────────────────────────────────────────
+    assert _org(registry, org).stripe_subscription_id is None
 
 
 def test_a_retry_after_the_registry_failed_still_updates_the_registry(
-    registry, workspace, org, monkeypatch
+    deliver, stripe, workspace, org, registry, monkeypatch
 ):
-    stripe = _Stripe()
-    writer = InstanceWriter("sqlite://", engine=workspace)
-    svc = BillingService(
-        registry=registry,
-        stripe=stripe,
-        grant_credits=_Grant(),
-        sync_instance=instance_sync_for(lambda inst: writer),
-    )
-    stripe.event = _sub_event("evt_up", "customer.subscription.created", "active", created=100)
+    stripe.now("active")
     real = registry.set_organization_billing
 
     def fail_once(*a: Any, **k: Any) -> Any:
@@ -269,77 +314,64 @@ def test_a_retry_after_the_registry_failed_still_updates_the_registry(
 
     monkeypatch.setattr(registry, "set_organization_billing", fail_once)
     with pytest.raises(OSError):
-        svc.handle_webhook(b"", "")
-    assert _config(workspace)["account_state"] == "active"  # the workspace took it
-
-    result = svc.handle_webhook(b"", "")  # Stripe's redelivery
-    assert result["status"] == "subscription_synced"
-    o = registry.session.get(Organization, org)
+        deliver("evt_1", "created", "active")
+    deliver("evt_1", "created", "active")  # Stripe's redelivery
+    o = _org(registry, org)
     assert o.plan_id == "agency" and o.stripe_subscription_id == "sub_1"
 
 
-def test_a_replacements_active_update_is_adopted_before_its_creation_arrives(
-    bill, workspace, org, registry
-):
-    bill(
-        _sub_event(
-            "evt_1", "customer.subscription.created", "active", created=100, sub_id="sub_old"
-        )
-    )
-    bill(
-        _sub_event(
-            "evt_2", "customer.subscription.deleted", "canceled", created=200, sub_id="sub_old"
-        )
-    )
-    result = bill(
-        _sub_event(
-            "evt_4", "customer.subscription.updated", "active", created=400, sub_id="sub_new"
-        )
-    )
-    assert result["status"] == "subscription_synced"
-    assert _config(workspace)["account_state"] == "active"
-    # Its late, older "incomplete" creation changes nothing.
-    late = bill(
-        _sub_event(
-            "evt_3", "customer.subscription.created", "incomplete", created=300, sub_id="sub_new"
-        )
-    )
-    assert late["status"] in ("subscription_synced", "stale")
-    assert _config(workspace)["account_state"] == "active"
-    assert registry.session.get(Organization, org).stripe_subscription_id == "sub_new"
+def test_a_deprovisioned_workspace_is_skipped(deliver, stripe, workspace, org, registry):
+    inst = registry.list_organization_instances(org)[0]
+    inst.deprovisioned_at = datetime(2027, 1, 2, tzinfo=UTC)
+    registry.session.commit()
+    stripe.now("active")
+    assert deliver("evt_1", "created", "active")["status"] == "subscription_synced"
+    assert _config(workspace)["account_state"] == "trial"
 
 
-def test_a_delayed_incomplete_creation_never_reclaims_the_live_subscription(
-    bill, workspace, org, registry
-):
-    bill(
-        _sub_event(
-            "evt_1", "customer.subscription.created", "active", created=200, sub_id="sub_live"
-        )
+def test_the_org_is_locked_before_stripe_is_read(deliver, stripe, org, registry, monkeypatch):
+    """Reading first would let an older answer be written after a newer one."""
+    calls: list[str] = []
+    real_lock, real_list = registry.lock_organization, stripe.list_subscriptions
+    monkeypatch.setattr(
+        registry, "lock_organization", lambda o: (calls.append("lock"), real_lock(o))[1]
     )
-    result = bill(
-        _sub_event(
-            "evt_0", "customer.subscription.created", "incomplete", created=100, sub_id="sub_stray"
-        )
+    monkeypatch.setattr(
+        stripe, "list_subscriptions", lambda c: (calls.append("read"), real_list(c))[1]
     )
-    assert result["status"] == "not_current_subscription"
-    o = registry.session.get(Organization, org)
-    assert o.stripe_subscription_id == "sub_live" and o.status == "active"
-    # ...so the live subscription's later cancellation still lands.
-    bill(
-        _sub_event(
-            "evt_2", "customer.subscription.deleted", "canceled", created=300, sub_id="sub_live"
-        )
-    )
-    assert _config(workspace)["account_state"] == "expired"
+    stripe.now("active")
+    deliver("evt_1", "created", "active")
+    assert calls == ["lock", "read"]
 
 
-def test_an_incomplete_first_subscription_is_remembered_without_blocking_the_trial(
-    bill, workspace, org, registry
-):
-    bill(_sub_event("evt_1", "customer.subscription.created", "incomplete", created=100))
-    o = registry.session.get(Organization, org)
-    assert o.stripe_subscription_id == "sub_1"
-    assert o.status != "past_due"  # an unfinished first payment isn't a failed one
-    bill(_sub_event("evt_2", "customer.subscription.updated", "active", created=200))
-    assert _config(workspace)["account_state"] == "active"
+def test_the_gateway_lists_every_subscription_as_plain_data(monkeypatch):
+    import stripe as sdk
+
+    from controlplane.stripe_gateways import StripeWebhookGateway
+
+    seen: dict[str, Any] = {}
+
+    def fake_list(**kw: Any) -> Any:
+        seen.update(kw)
+        return sdk.ListObject.construct_from(
+            {
+                "object": "list",
+                "has_more": False,
+                "url": "/v1/subscriptions",
+                "data": [{"object": "subscription", **_sub("canceled")}],
+            },
+            "k",
+        )
+
+    monkeypatch.setattr(sdk.Subscription, "list", fake_list)
+    gw = StripeWebhookGateway(api_key="k", webhook_secret="w")  # pragma: allowlist secret
+    subs = gw.list_subscriptions("cus_1")
+    assert seen["customer"] == "cus_1" and seen["status"] == "all"  # ended ones included
+    assert subs is not None and type(subs[0]) is dict
+    assert subs[0]["items"]["data"][0]["price"]["id"] == "price_agency"
+
+    def missing(**kw: Any) -> Any:
+        raise sdk.InvalidRequestError("No such customer", "customer", code="resource_missing")
+
+    monkeypatch.setattr(sdk.Subscription, "list", missing)
+    assert gw.list_subscriptions("cus_gone") is None

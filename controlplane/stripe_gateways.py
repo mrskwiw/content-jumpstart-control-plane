@@ -58,6 +58,17 @@ class StripeWebhookGateway:
             raise StripeSignatureError("event must be a JSON object")
         return cast("dict[str, Any]", _to_plain(data))
 
+    def list_subscriptions(self, customer_id: str) -> list[dict[str, Any]] | None:
+        try:
+            subs = stripe.Subscription.list(
+                api_key=self._api_key, customer=customer_id, status="all", limit=100
+            )
+            return [sub.to_dict() for sub in subs.auto_paging_iter()]
+        except stripe.InvalidRequestError as exc:
+            if exc.code == "resource_missing":  # the customer was deleted in Stripe
+                return None
+            raise
+
 
 class StripeCheckoutGateway:
     """Creates Checkout sessions + changes subscriptions (``CheckoutGateway`` impl)."""
@@ -160,6 +171,9 @@ class StubWebhookGateway:
         if not isinstance(data, dict):
             raise StripeSignatureError("stub: event must be a JSON object")
         return cast("dict[str, Any]", data)
+
+    def list_subscriptions(self, customer_id: str) -> list[dict[str, Any]] | None:
+        return None  # no Stripe to ask: billing uses the event's own snapshot
 
 
 class StubCheckoutGateway:
