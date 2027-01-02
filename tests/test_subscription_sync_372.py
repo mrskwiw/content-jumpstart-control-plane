@@ -253,12 +253,34 @@ def test_the_newest_of_two_live_subscriptions_sets_the_plan(
     assert _org(registry, org).stripe_subscription_id == "sub_a"
 
 
-def test_a_deleted_customer_falls_back_to_the_events_snapshot(
+def test_without_a_stripe_to_ask_the_events_snapshot_is_used(
     deliver, stripe, workspace, org, monkeypatch
 ):
     monkeypatch.setattr(stripe, "list_subscriptions", lambda customer_id: None)
     deliver("evt_1", "deleted", "active")  # "deleted" means canceled, whatever it carries
     assert _config(workspace)["account_state"] == "expired"
+
+
+def test_a_late_active_event_cannot_revive_a_deleted_customer(
+    deliver, stripe, workspace, org, registry
+):
+    stripe.now("active")
+    deliver("evt_1", "created", "active")
+    stripe.subs.clear()  # the customer, and so every subscription, is gone from Stripe
+    deliver("evt_2", "deleted", "canceled")
+    assert _config(workspace)["account_state"] == "expired"
+    deliver("evt_3", "updated", "active")  # older, delivered last
+    assert _config(workspace)["account_state"] == "expired"
+    assert _org(registry, org).status == "past_due"
+
+
+@pytest.mark.parametrize("status", ["active", "incomplete"])
+def test_a_deleted_customer_who_never_subscribed_keeps_the_trial(
+    deliver, stripe, workspace, org, status
+):
+    assert deliver("evt_1", "updated", status)["status"] == "no_change"
+    cfg = _config(workspace)
+    assert cfg["account_state"] == "trial" and cfg["trial_ends_at"] == TRIAL_END
 
 
 def test_an_unmapped_price_is_retried_until_it_is_mapped(deliver, stripe, workspace, org, registry):
@@ -374,4 +396,4 @@ def test_the_gateway_lists_every_subscription_as_plain_data(monkeypatch):
         raise sdk.InvalidRequestError("No such customer", "customer", code="resource_missing")
 
     monkeypatch.setattr(sdk.Subscription, "list", missing)
-    assert gw.list_subscriptions("cus_gone") is None
+    assert gw.list_subscriptions("cus_gone") == []

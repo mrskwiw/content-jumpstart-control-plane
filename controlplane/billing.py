@@ -149,7 +149,8 @@ class StripeGateway(Protocol):
     def list_subscriptions(self, customer_id: str) -> list[dict[str, Any]] | None:
         """All the customer's subscriptions as they are now, ended ones included.
 
-        None if Stripe can't say (deleted customer, stub): use the event's snapshot.
+        Empty if the customer no longer exists. None only if there is no Stripe to ask
+        (the stub): use the event's snapshot.
         """
         ...
 
@@ -435,7 +436,13 @@ class BillingService:
             listed = self._stripe.list_subscriptions(customer_id) if customer_id else None
         except Exception as exc:  # noqa: BLE001 - any failure means "retry later"
             raise BillingRetryError(f"org {org.id}: subscriptions not readable") from exc
-        sub = _deciding_subscription(listed or [snapshot])
+        if listed is None:
+            listed = [snapshot]
+        elif not listed and org.stripe_subscription_id:
+            # Deleted in Stripe, taking the subscription with it. The snapshot may be
+            # older than that, so it must not restore access.
+            listed = [{"id": org.stripe_subscription_id, "status": "canceled"}]
+        sub = _deciding_subscription(listed)
         if sub is None:
             return {"status": "no_change", "org": org.id}
 

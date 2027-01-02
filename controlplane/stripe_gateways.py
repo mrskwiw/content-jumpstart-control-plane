@@ -66,7 +66,7 @@ class StripeWebhookGateway:
             return [sub.to_dict() for sub in subs.auto_paging_iter()]
         except stripe.InvalidRequestError as exc:
             if exc.code == "resource_missing":  # the customer was deleted in Stripe
-                return None
+                return []
             raise
 
 

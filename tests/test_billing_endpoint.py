@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
@@ -158,3 +159,22 @@ def test_a_subscription_reaches_the_workspace_through_the_webhook(factory):
     )
     assert resp.status_code == 200
     assert applied and applied[0]["account_state"] == "active"
+
+
+def test_a_slow_webhook_does_not_hold_up_other_requests(factory):
+    # Stripe and workspace calls block, so they must not run on the event loop.
+    on_loop: list[bool] = []
+
+    class Probe(FakeGateway):
+        def construct_event(self, payload: bytes, sig_header: str) -> dict[str, Any]:
+            try:
+                asyncio.get_running_loop()
+                on_loop.append(True)
+            except RuntimeError:
+                on_loop.append(False)
+            return super().construct_event(payload, sig_header)
+
+    client = _client(factory, Probe(_EVENT), RecordingGrant())
+    resp = client.post("/webhooks/stripe", content=b"{}", headers={"Stripe-Signature": "sig"})
+    assert resp.status_code == 200
+    assert on_loop == [False]
