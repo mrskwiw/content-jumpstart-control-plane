@@ -36,7 +36,7 @@ class RecordingGrant:
     def __init__(self) -> None:
         self.calls: list[int] = []
 
-    def __call__(self, instance, amount, source, expires_at) -> str:  # type: ignore[no-untyped-def]
+    def __call__(self, instance, amount, source, expires_at, *, key="") -> str:  # type: ignore[no-untyped-def]
         self.calls.append(amount)
         return "lot"
 

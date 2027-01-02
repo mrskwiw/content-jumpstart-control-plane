@@ -20,6 +20,7 @@ from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, ConfigDict
 
 from controlplane.billing import (
+    BillingRetryError,
     BillingService,
     GrantCredits,
     StripeGateway,
@@ -165,6 +166,9 @@ async def stripe_webhook(request: Request) -> dict[str, Any]:
             return service.handle_webhook(payload, sig_header)
         except StripeSignatureError as exc:
             raise HTTPException(status_code=400, detail="Invalid Stripe signature") from exc
+        except BillingRetryError as exc:
+            # Not recorded: Stripe redelivers, and the retry is applied afresh.
+            raise HTTPException(status_code=503, detail="Billing event deferred") from exc
 
 
 # ── Checkout endpoints (per-instance bearer token auth) ─────────────────────────

@@ -7,6 +7,8 @@ partial-state-on-failure, and best-effort reaping are all asserted without HTTP.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 from cryptography.fernet import Fernet
 
@@ -313,3 +315,28 @@ def test_empty_schema_fails_with_a_useful_message() -> None:
         provision_blank_instance(cfg, _slot(), db, host, dns)  # type: ignore[arg-type]
     assert exc.value.step is ProvisioningStep.APPLY_SCHEMA
     assert "schema" in str(exc.value).lower()
+
+
+def test_instances_never_get_the_control_planes_webhook_secret() -> None:
+    # A Stripe signing secret belongs to one endpoint (the control plane's); on an
+    # instance it verifies nothing and only made its own checkout look usable (BUGS #371).
+    host = RenderHostProvider()
+    cfg = replace(
+        _cfg(), stripe_webhook_secret="whsec_cp", resend_api_key="re_x", email_from="n@x.com"
+    )
+    provision_blank_instance(cfg, _slot(), SupabaseProvider(), host, CloudflareDnsProvider())  # type: ignore[arg-type]
+    env = dict(host.created_spec.env_vars)  # type: ignore[attr-defined]
+    assert "STRIPE_WEBHOOK_SECRET" not in env
+    assert "whsec_cp" not in env.values()
+
+
+def test_instances_are_told_where_the_control_plane_is() -> None:
+    host = RenderHostProvider()
+    cfg = replace(
+        _cfg(),
+        control_plane_url="https://cp.example.com",
+        resend_api_key="re_x",
+        email_from="n@x.com",
+    )
+    provision_blank_instance(cfg, _slot(), SupabaseProvider(), host, CloudflareDnsProvider())  # type: ignore[arg-type]
+    assert host.created_spec.env_vars["CONTROL_PLANE_URL"] == "https://cp.example.com"  # type: ignore[attr-defined]
