@@ -70,7 +70,12 @@ class FakeGateway:
 
 
 def _org(reg: RegistryService, *, with_workspace: bool = True) -> str:
-    org = reg.create_organization(name="Acme", billing_email="a@acme.com", plan_id="starter")
+    org = reg.create_organization(
+        name="Acme",
+        billing_email="a@acme.com",
+        plan_id="starter",
+        stripe_subscription_id="sub_live",  # credits are sold only to subscribers (#373)
+    )
     if with_workspace:
         inst = reg.create_pool_instance(
             db_provider="neon",
@@ -489,7 +494,7 @@ def test_a_customer_that_disagrees_with_the_org_changes_nothing(registry):
     result = _billing(registry, event, _KeyedRecorder()).handle_webhook(b"", "")
     assert result["status"] == "customer_conflict"
     org = registry.session.get(Organization, org_id)
-    assert org.stripe_customer_id == "cus_A" and org.stripe_subscription_id is None
+    assert org.stripe_customer_id == "cus_A" and org.stripe_subscription_id == "sub_live"
 
 
 # ── Codex round 2 on the control-plane change ───────────────────────────────────
@@ -548,7 +553,7 @@ def test_a_known_customer_naming_another_org_is_a_conflict(registry):
         _billing(registry, sub_event, grant).handle_webhook(b"", "")["status"]
         == "customer_conflict"
     )
-    assert registry.session.get(Organization, org_a).stripe_subscription_id is None
+    assert registry.session.get(Organization, org_a).stripe_subscription_id == "sub_live"
 
 
 @pytest.mark.parametrize(

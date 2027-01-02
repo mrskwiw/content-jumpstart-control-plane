@@ -18,7 +18,7 @@ from sqlalchemy.pool import StaticPool
 
 from controlplane.checkout import CheckoutError, CheckoutService
 from controlplane.db import create_all
-from controlplane.models import Plan
+from controlplane.models import OrgStatus, Plan
 from controlplane.plans import seed_plans
 from controlplane.registry import RegistryService
 
@@ -60,9 +60,13 @@ class FakeGateway:
         self.update_calls.append(kw)
 
 
-def _org(reg: RegistryService, *, customer="cus_1") -> str:
+def _org(reg: RegistryService, *, customer="cus_1", subscription="sub_1") -> str:
     org = reg.create_organization(
-        name="Acme", billing_email="a@acme.com", plan_id="starter", stripe_customer_id=customer
+        name="Acme",
+        billing_email="a@acme.com",
+        plan_id="starter",
+        stripe_customer_id=customer,
+        stripe_subscription_id=subscription,
     )
     return org.id
 
@@ -116,6 +120,21 @@ def test_topup_checkout_sets_amount_quantity_and_credits_metadata(registry):
     assert call["metadata"] == {"org_id": org_id, "credits": "500"}
 
 
+@pytest.mark.parametrize(
+    "subscription,status",
+    [(None, "active"), ("sub_1", "past_due"), ("sub_1", "suspended"), ("sub_1", "canceled")],
+    ids=["trial", "past-due-or-lapsed", "suspended", "canceled"],
+)
+def test_credits_are_not_sold_without_an_active_subscription(registry, subscription, status):
+    # Owner rule 2027-01-02 (BUGS #373).
+    org_id = _org(registry, subscription=subscription)
+    registry.set_organization_billing(org_id, status=OrgStatus(status))
+    gw = FakeGateway()
+    with pytest.raises(CheckoutError, match="active subscription"):
+        _service(registry, gw).topup_checkout(org_id, 500)
+    assert gw.payment_calls == []
+
+
 def test_topup_checkout_rejects_non_positive(registry):
     org_id = _org(registry)
     with pytest.raises(CheckoutError):
@@ -161,7 +180,7 @@ def test_change_plan_monthly_price(registry):
 
 
 def test_change_plan_without_subscription_raises(registry):
-    org_id = _org(registry)  # no stripe_subscription_id
+    org_id = _org(registry, subscription=None)  # no stripe_subscription_id
     with pytest.raises(CheckoutError, match="no active subscription"):
         _service(registry, FakeGateway()).change_plan(org_id, "starter")
 
